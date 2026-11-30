@@ -157,6 +157,33 @@ laid out for the fragment (A = 16 weight rows, so a lane's eight results share o
 of the per-16-weight K-quant rescale that kills it here. Doing that in this engine would mean a repack pass and our own
 pack format — a project, not a kernel — but it is the shape of the evidence that would reopen `GEMM_TC`.
 
+## FP8 on RDNA4, measured and declined
+
+RDNA4 does have FP8 matrix cores, and they are **2x the f16 ones**: `v_wmma_f32_16x16x16_fp8_fp8` is 8 cycles against
+16 for `_f16` in AMD's instruction calculator (`ROCM/amd_matrix_instruction_calculator`, the `rdna4` block), and tuned
+kernels measure 230-258 TFLOPS against 126-137 on the 9070 XT. The instructions exist on gfx1201
+(`__builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12`, opcodes 70-73 in the RDNA4 ISA reference), they are OCP E4M3
+(max 448, the same encoding `GgmlType::F8E4M3` already round-trips), and they take **no scale in hardware**.
+
+Neither an FP8 prefill path nor an FP8 KV cache is worth building here:
+
+- **Prefill is not MMA-bound.** A token is ~8.8 GFLOP of GEMM (dense ~2.7, experts ~5.9); at the measured 820 tok/s
+  that is ~7 TFLOP/s, about 4% of the card's 195 TFLOPS. Doubling a resource used at 4% changes nothing.
+- **FP8 weights would make the model larger.** The expert pool is NVFP4 at 4.5 bits/weight; e4m3 with a per-32 scale is
+  8-8.5, i.e. 1.9x bigger, on a card whose decode problem is expert residency. (The Q8_0 dense weights, 6.0 GB, would
+  halve — but that is a requantization question about the pack, not a kernel one.)
+- **An FP8 KV cache is no better than the q8_0 this engine already has.** Both are 1 byte/value: q8_0 is 34 B per 32
+  values, e4m3 with a per-32 scale 33-34 B. On round-trip error q8_0's 8-bit block scale beats e4m3's 3 mantissa bits on
+  Gaussian blocks (0.52% against 2.38% relative L2) and ties on heavy-tailed ones (1.10% against 0.96%); attention
+  logits are dominated by the large entries, where q8_0 is 5-8x more accurate. It would also inherit q8's cost: any
+  non-f16 cache drops Inkling 2 to `ink_attn` (see "Faster Inkling 2 kernels").
+
+What the same accounting does support is switching an Inkling 2 run from f16 to **q8** KV, which exists today. The KV
+reserve that `state_bytes` holds back doubles the cache for the growth copy, and at `--ctx 32768` f16 costs 1.50 GiB
+against q8's 0.80: **0.73 GiB back, about 139 expert slots** at 5.62 GiB per GiB of slots, for an estimated +6-9% decode
+at 32K (+16% at 256K) as the hit rate rises. The estimate assumes the hit rate scales with the pool, which it does not
+do exactly — the extra slots hold the cold tail.
+
 ## What is left, measured
 
 Profiled on the same 35B prefill (`rocprofv3 --kernel-trace`, pp 4096): 54% of the kernel time is the quantized
