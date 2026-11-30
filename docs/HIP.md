@@ -133,6 +133,28 @@ the KV cache than a 16 GB card has left over for experts, so the run above strea
   attention instead of the matrix cores.
 - `STRATA_DS_FAST_KERNELS=0` runs Inkling 2 on the older attention and controller kernels (see "Faster Inkling 2
   kernels" below); `1` forces the faster ones under `--fixed-experts` too.
+- `STRATA_VERIFY_GEMM=N` runs a draft check of more than `N` rows through the GEMM instead of the matvec kernels on
+  any backend. It exists to re-test a refuted hypothesis: CUDA switches a check of 7 rows or more to the GEMM
+  (184 ms against 254 at 16 rows on an RTX 3060), and the matvec path reads an expert's weights again for every row
+  it serves, so HIP was expected to gain from the same cutoff. It does not — 4 rows decode 30.4 tok/s matvec against
+  25.1 GEMM, 8 rows 22.7 against 17.5, and the GEMM accepts fewer drafts (37/78 against 40/68) because the batched
+  rounding differs from the per-row one. Leave it unset.
+
+## Why a draft check does not move to the GEMM on HIP
+
+The CUDA cutoff above was measured there, not here. On gfx1201 the GEMM branch is slower at both window sizes that
+matter (measurements in the `STRATA_VERIFY_GEMM` switch above), so the matvec path's per-row cost is its honest cost
+rather than a weight-reread artefact.
+
+That matters because the per-row cost is what decides whether a drafter can pay at all. A verify window costs
+`26 ms + 11.3 ms a row` against a plain 17.4 ms token, so a 4-row window needs >100% acceptance to break even and a
+16-row one needs 73%. The fixed 26 ms is host work, not GPU: `prefill_ffn_pool` reads the routed ids to the host once
+per layer visit (`be.get`), and `Backend::dtoh` on HIP calls `self.wait()`, a `hipStreamSynchronize` of both streams,
+before a synchronous copy. An empty `be.get` costs 0.72 ms and a 1-int one issued next costs 0.03 — so the price is
+the drain, not the bytes, and no readback of any size avoids it. The decode path already avoids it: `step_fast` routes
+on the device, hands misses to the CPU worker through mapped memory and captures one graph with a single sync, which
+is why a plain token costs 17.4 ms. Moving the verify window to that shape is the change that would make drafting
+pay; it is a port of machinery this backend already runs, not a new design.
 
 ## Why the prefill GEMM does not use int8 matrix cores
 

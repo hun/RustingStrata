@@ -1364,8 +1364,20 @@ impl Device {
     /// an RTX 3060: on CUDA a check of 7 rows or more is faster through the GEMM (16 rows take 184 ms against 254 ms),
     /// on Vulkan the matvec kernels are faster up to `VERIFY_MAX` rows. A prompt chunk keeps the old limit, so the
     /// logits of a plain run are unchanged.
+    ///
+    /// HIP keeps the matvec path, against a plausible argument that it should not: `moe_gemv` reads an expert's
+    /// weights again for every row it serves (it indexes by the (row, pair) block, with no dedup), so a wide check
+    /// was expected to pay for the GEMM's staging. `STRATA_VERIFY_GEMM` moves the cutoff to any backend to test it.
+    /// It was tested here (rx9070xt, Inkling 2 Mini UD-Q4_K_XL, `bench --pp 184 --tg 64`, three interleaved rounds,
+    /// decode tok/s): 4 rows 30.4 matvec against 25.1 GEMM (-17%), 8 rows 22.7 against 17.5 (-23%). The GEMM also
+    /// accepted fewer drafts (37/78 against 40/68 at 4 rows), so it is less accurate as well as slower — the batched
+    /// rounding differs from the per-row one, the same difference that makes `--fixed-experts` the bit-identical
+    /// path. So the per-row cost is the matvec path's honest cost on this card, not a weight-reread artefact, and the
+    /// variable stays as the instrument for re-testing it rather than as a switch to turn on.
     fn small(be: &dyn Backend, nt: usize, verify: bool) -> bool {
-        nt <= if verify && be.name() == "cuda" { 6 } else { VERIFY_MAX }
+        let cut = std::env::var("STRATA_VERIFY_GEMM").ok().and_then(|v| v.parse().ok()).or(
+            (verify && be.name() == "cuda").then_some(6usize));
+        nt <= cut.unwrap_or(VERIFY_MAX)
     }
 
     fn proj_n(be: &dyn Backend, w: &GpuTensor, small: bool, nt: usize, x: u64, xq: u64, y: u64, act: i32) -> Result<()> {
