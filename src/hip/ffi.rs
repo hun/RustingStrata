@@ -24,6 +24,7 @@ pub const MEMCPY_D2H: c_int = 2;
 pub const MEMCPY_D2D: c_int = 3;
 pub const HOST_MALLOC_PORTABLE: u32 = 1;
 pub const HOST_MALLOC_MAPPED: u32 = 2;
+pub const HOST_REGISTER_MAPPED: u32 = 2;
 pub const HOST_REGISTER_PORTABLE: u32 = 1;
 pub const HOST_REGISTER_READ_ONLY: u32 = 8;
 pub const EVENT_DISABLE_TIMING: u32 = 2;

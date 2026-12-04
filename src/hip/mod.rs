@@ -666,6 +666,36 @@ impl Backend for Gpu {
         Ok(b)
     }
 
+    /// `STRATA_KV_HOST` on HIP: the K/V cache in anonymous host memory, pinned and mapped into the device address
+    /// space, so the GPU kernels read it over PCIe and the VRAM it would take is free for experts. Mirrors CUDA's
+    /// `alloc_host`; the mapping outlives every use as the `Buf` owner, which unregisters it before it is unmapped.
+    fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
+        // Anonymous memory on 2 MB huge pages (the CPU attention walks it all each token: 4 KB pages cost ~30% in
+        // TLB misses), then pinned and mapped into the device with hipHostRegister.
+        struct Reg { #[allow(dead_code)] m: memmap2::MmapMut, h: usize, hip: Arc<ffi::Hip> }
+        unsafe impl Send for Reg {}
+        unsafe impl Sync for Reg {}
+        impl Drop for Reg {
+            fn drop(&mut self) { unsafe { let _ = (self.hip.host_unregister)(self.h as *mut c_void); } }
+        }
+        const HP: usize = 2 << 20;
+        let len = bytes.max(1).next_multiple_of(HP);
+        let mut m = memmap2::MmapMut::map_anon(len + HP)?;
+        #[cfg(target_os = "linux")]
+        let _ = m.advise(memmap2::Advice::HugePage);
+        let base = m.as_mut_ptr() as usize;
+        let h = base.next_multiple_of(HP);
+        unsafe { std::ptr::write_bytes(h as *mut u8, 0, len) };
+        let r = unsafe { (self.hip.host_register)(h as *mut c_void, len, ffi::HOST_REGISTER_MAPPED | ffi::HOST_REGISTER_PORTABLE) };
+        self.hip.check(r, "hipHostRegister")?;
+        // From here a failure drops `reg`, which unregisters the range before the mapping goes.
+        let reg = Reg { m, h, hip: self.hip.clone() };
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        self.hip.check(unsafe { (self.hip.host_device_ptr)(&mut dev, h as *mut c_void, 0) }, "hipHostGetDevicePointer")?;
+        anyhow::ensure!(dev as usize == h, "mapped host memory has a device address other than its host one");
+        Ok(Buf::new(dev as u64, bytes, reg))
+    }
+
     /// Queue a host-to-device copy on the kernels' stream, or on the copy queue inside `beside`, and return once
     /// `src` may be reused: from pageable memory the runtime stages the buffer inside the call, and large copies go
     /// through the pinned ring so the DMA does not stop the host (expert streaming during prefill).
