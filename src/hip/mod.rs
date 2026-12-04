@@ -40,8 +40,21 @@ pub struct Gpu {
     side: ffi::Stream,
     marks: Vec<Event>,
     next_mark: std::sync::atomic::AtomicUsize,
-    /// Host ranges `pin_host` registered (start, end, the address registered): `htod` copies from them directly.
-    pinned: std::sync::RwLock<Vec<(usize, usize, usize)>>,
+    /// Host ranges `pin_host` registered (start, end, the device address of start or 0): `htod` copies from them
+    /// directly, and `host_ptr` hands kernels the device address.
+    pinned: std::sync::RwLock<Vec<(usize, usize, u64)>>,
+    /// Inside `beside`: `htod` copies go to `side` instead of `stream`.
+    beside: std::sync::atomic::AtomicBool,
+    /// Beside-mark events, created once and reused round robin: a `hipStreamWaitEvent` already queued keeps the
+    /// record it saw, so a mark must stay alive while the main queue can still be waiting on it.
+    beside_marks: Vec<Event>,
+    next_beside_mark: std::sync::atomic::AtomicUsize,
+    /// Reusable: records where the main queue stood when a `beside` began, so the side queue can wait for it.
+    /// Sized like `beside_marks`: a re-record while a wait on the old record is still queued is undefined, so the
+    /// two rings advance together and an index is not reused until every event of that index has completed.
+    beside_starts: Vec<Event>,
+    /// The mark index of the last `beside`'s side record; the next `beside` makes the main queue wait on it.
+    lag: Mutex<Option<usize>>,
     fns: HashMap<String, ffi::Func>,
     /// "gfx1201": the target hiprtc compiled for.
     arch: String,
@@ -202,6 +215,8 @@ impl Gpu {
         let mut side: ffi::Stream = std::ptr::null_mut();
         hip.check(unsafe { (hip.stream_create)(&mut side, ffi::STREAM_NON_BLOCKING) }, "hipStreamCreate(side)")?;
         let marks = (0..MARKS).map(|_| Event::new(&hip)).collect::<anyhow::Result<Vec<_>>>()?;
+        let beside_marks = (0..BESIDE_MARKS).map(|_| Event::new(&hip)).collect::<anyhow::Result<Vec<_>>>()?;
+        let beside_starts = (0..BESIDE_MARKS).map(|_| Event::new(&hip)).collect::<anyhow::Result<Vec<_>>>()?;
         let mut module: ffi::Module = std::ptr::null_mut();
         hip.check(unsafe { (hip.module_load)(&mut module, obj.as_ptr().cast()) }, "hipModuleLoadData")?;
         let mut fns = HashMap::new();
@@ -234,7 +249,9 @@ impl Gpu {
         hip.check(unsafe { (hip.host_device_ptr)(&mut dev, host, 0) }, "hipHostGetDevicePointer(ring)")?;
         let staging = Staging { _pin: Buf::new(dev as u64, RING, PinnedHost { hip: hip.clone(), p: host }), host: host.cast(), head: 0, busy: VecDeque::new() };
         let pci = hip.pci_bus_id(device as i32);
-        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, am: am_buf,
+        Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(),
+                 beside_marks, next_beside_mark: Default::default(), beside_starts, lag: Default::default(),
+                 fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging) })
     }
 
@@ -259,13 +276,15 @@ impl Gpu {
     }
 
     fn wait(&self) -> anyhow::Result<()> {
+        // The side queue holds copies `beside` left for the main queue to see before the next launch, and `sync`
+        // means all device work: wait it too.
         self.hip.check(unsafe { (self.hip.stream_sync)(self.side) }, "hipStreamSynchronize(side)")?;
         self.hip.check(unsafe { (self.hip.stream_sync)(self.stream) }, "hipStreamSynchronize")
     }
 
     /// Record the point `stream` has reached in the next mark event, and return the slot it went to.
     ///
-    /// The 64 events are a ring, so a mark held across 64 later marks refers to a later point by the time it is
+    /// The events are a ring, so a mark held across a full turn of it refers to a later point by the time it is
     /// waited on. That over-synchronises, which is safe: the marks exist to save a wait between the two streams,
     /// never to stand in for one, and no caller may depend on a mark being exactly the point it recorded.
     fn mark(&self, stream: ffi::Stream) -> anyhow::Result<usize> {
@@ -274,13 +293,23 @@ impl Gpu {
         Ok(i)
     }
 
-    /// `htod` on `stream`: queue the copy and return once `src` may be reused. From pageable memory the runtime
-    /// stages the buffer inside the call, and large copies go through the pinned ring so the DMA does not stop the
-    /// host (expert streaming during prefill).
+    /// Make `dst` wait for `i`'s record on `beside`'s mark ring.
+    fn mark_wait(&self, dst: ffi::Stream, i: usize) -> anyhow::Result<()> {
+        self.hip.check(unsafe { (self.hip.stream_wait_event)(dst, self.beside_marks[i % BESIDE_MARKS].ev, 0) }, "hipStreamWaitEvent")
+    }
+
+    /// `i`'s start event recorded on `dst`, for the side queue to wait on. The start ring advances with the mark
+    /// ring, so a start is not re-recorded while the wait on its previous record can still be queued.
+    fn start(&self, dst: ffi::Stream, i: usize) -> anyhow::Result<()> {
+        Ok(self.beside_starts[i % BESIDE_MARKS].record(dst)?)
+    }
+
     fn htod_on(&self, stream: ffi::Stream, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
         anyhow::ensure!(off + src.len() <= dst.len(), "htod: {} bytes at {off} into {}", src.len(), dst.len());
+        // From a range `pin_host` registered the DMA reads `src` itself: no host copy through the ring, which runs
+        // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging).
         let (s0, s1) = (src.as_ptr() as usize, src.as_ptr() as usize + src.len());
-        if src.len() < RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _)| a <= s0 && s1 <= b) {
+        if src.len() <= RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _)| a <= s0 && s1 <= b) {
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + off as u64) as *mut c_void, src.as_ptr().cast(), src.len(),
                                                      ffi::MEMCPY_H2D, stream) };
             return self.hip.check(r, "hipMemcpyAsync(htod)");
@@ -289,7 +318,8 @@ impl Gpu {
         for (i, c) in src.chunks(RING).enumerate() {
             if g.head + c.len() > RING { g.head = 0; }
             let (a, b) = (g.head, g.head + c.len());
-            // Regions still being read by an earlier copy have to complete before the host overwrites them.
+            // Regions still being read by an earlier copy have to complete before the host overwrites them. Each
+            // event is recorded on the stream its copy went to, so this waits on the right queue.
             while g.busy.iter().any(|&(s, e, _)| s < b && a < e) {
                 let (_, _, ev) = g.busy.pop_front().unwrap();
                 self.hip.check(unsafe { (self.hip.event_sync)(ev.ev) }, "hipEventSynchronize")?;
@@ -521,7 +551,7 @@ impl Drop for Gpu {
     /// Unlock what `pin_host` locked, before the mapping it belongs to goes.
     fn drop(&mut self) {
         let _ = self.wait();
-        for &(_, _, p) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(p as *mut c_void) }; }
+        for &(s, _, _) in self.pinned.read().unwrap().iter() { unsafe { (self.hip.host_unregister)(s as *mut c_void) }; }
     }
 }
 
@@ -550,6 +580,9 @@ const RING: usize = 64 << 20;
 /// Mark events of the copy queue (`Gpu::mark`).
 const MARKS: usize = 64;
 const RING_MIN: usize = 256 << 10;
+/// The beside-mark ring: one event per `beside` records the side queue; the main queue waits on the previous one.
+/// Deeper than the lag by enough that a mark is not overwritten while a wait on it is still queued.
+const BESIDE_MARKS: usize = 8;
 
 fn alloc_raw(hip: &Arc<ffi::Hip>, bytes: usize) -> anyhow::Result<Buf> {
     let mut p: *mut c_void = std::ptr::null_mut();
@@ -607,8 +640,13 @@ impl Backend for Gpu {
         Ok(b)
     }
 
-    /// `htod_on` the kernels' stream.
-    fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.stream, src, dst, off) }
+    /// Queue a host-to-device copy on the kernels' stream, or on the copy queue inside `beside`, and return once
+    /// `src` may be reused: from pageable memory the runtime stages the buffer inside the call, and large copies go
+    /// through the pinned ring so the DMA does not stop the host (expert streaming during prefill).
+    fn htod(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> {
+        let st = if self.beside.load(std::sync::atomic::Ordering::Relaxed) { self.side } else { self.stream };
+        self.htod_on(st, src, dst, off)
+    }
 
     fn htod_side(&self, src: &[u8], dst: &Buf, off: usize) -> anyhow::Result<()> { self.htod_on(self.side, src, dst, off) }
 
@@ -623,11 +661,18 @@ impl Backend for Gpu {
         for flags in [ffi::HOST_REGISTER_READ_ONLY | ffi::HOST_REGISTER_PORTABLE, ffi::HOST_REGISTER_PORTABLE] {
             last = unsafe { (self.hip.host_register)(pa as *mut c_void, pb - pa, flags) };
             if last == ffi::HIP_SUCCESS {
-                self.pinned.write().unwrap().push((pa, pb, pa));
+                // ROCm maps registered pages into the device's address space with or without hipHostRegisterMapped.
+                let mut dev: *mut c_void = std::ptr::null_mut();
+                let ok = unsafe { (self.hip.host_device_ptr)(&mut dev, pa as *mut c_void, 0) } == ffi::HIP_SUCCESS;
+                self.pinned.write().unwrap().push((pa, pb, if ok { dev as u64 } else { 0 }));
                 return Ok(true);
             }
         }
         self.hip.check(last, "hipHostRegister").map(|_| false)
+    }
+    fn host_ptr(&self, data: &[u8]) -> Option<u64> {
+        let (a, b) = (data.as_ptr() as usize, data.as_ptr() as usize + data.len());
+        self.pinned.read().unwrap().iter().find(|&&(s, e, d)| s <= a && b <= e && d != 0).map(|&(s, _, d)| d + (a - s) as u64)
     }
     fn side_mark(&self) -> anyhow::Result<usize> { self.mark(self.side) }
     fn main_waits(&self, m: usize) -> anyhow::Result<()> { self.wait_mark(self.stream, m) }
@@ -662,6 +707,37 @@ impl Backend for Gpu {
     }
 
     fn sync(&self) -> anyhow::Result<()> { self.wait() }
+
+    fn beside_overlaps(&self) -> bool { true }
+
+    /// CUDA's shape: the copy queue catches up with the kernels before `f`, `f`'s copies queue there beside its
+    /// launches, and the main queue waits on the PREVIOUS `beside`'s mark only, so this step's copies hide behind the
+    /// next step's kernels. A mark is reused round robin; a wait already queued keeps the record it saw.
+    fn beside(&self, f: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // The copies see the ops queued before `f`: the side queue waits for the main one as it stands now. Take
+        // the index first, so this beside's start and its mark share one slot of the two rings.
+        let i = self.next_beside_mark.fetch_add(1, Relaxed) % BESIDE_MARKS;
+        if *TRACE { crate::say!("hip beside {i}: copies on side, kernels on main"); }
+        self.start(self.stream, i)?;
+        self.hip.check(unsafe { (self.hip.stream_wait_event)(self.side, self.beside_starts[i].ev, 0) }, "hipStreamWaitEvent")?;
+        self.beside.store(true, Relaxed);
+        let r = f();
+        self.beside.store(false, Relaxed);
+        self.beside_marks[i].record(self.side)?;
+        // Only the previous beside's copies: waiting on this one would put the kernels behind the copies.
+        if let Some(p) = self.lag.lock().unwrap().replace(i) { self.mark_wait(self.stream, p)?; }
+        r
+    }
+
+    /// Ops after this see every `beside`'s copies: the main queue waits on the side queue as it stands now.
+    fn beside_join(&self) -> anyhow::Result<()> {
+        self.lag.lock().unwrap().take();
+        let i = self.next_beside_mark.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % BESIDE_MARKS;
+        if *TRACE { crate::say!("hip beside_join {i}: main waits for the side queue"); }
+        self.beside_marks[i].record(self.side)?;
+        self.mark_wait(self.stream, i)
+    }
 
     /// Recorded with `hipStreamBeginCapture`: the same launches, replayed by the driver with no host work.
     /// HIP refuses an allocation on a capturing stream ("operation not permitted when stream is capturing"), where
@@ -1087,14 +1163,24 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32) -> anyhow::Result<()> {
-        launch!(self, "qsa_pool", cfg(((t / 4 + 1) as u32, 1), 128, 0), ik, ring, pool, w, step, t as i32, n_rot as i32, base, eps);
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(hd == 256, "attn_prefill_gather: head_dim {hd} unsupported (256 only)");
+        let smem = crate::cuda::attn_prefill_gather_smem(nh / nkv, hd);
+        anyhow::ensure!(smem <= self.max_smem, "attn_prefill_gather: {smem} B of shared memory, {} allowed", self.max_smem);
+        launch!(self, "attn_prefill_gather", cfg((t as u32, nkv as u32), 128, smem as u32),
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, sel, sst as i32);
         Ok(())
     }
 
-    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize) -> anyhow::Result<()> {
+    fn qsa_pool(&self, ik: u64, ring: u64, pool: u64, w: u64, step: u64, t: usize, n_rot: usize, base: f32, eps: f32, off: usize) -> anyhow::Result<()> {
+        launch!(self, "qsa_pool", cfg(((t / 4 + 1) as u32, 1), 128, 0), ik, ring, pool, w, step, t as i32, n_rot as i32, base, eps, off as i32);
+        Ok(())
+    }
+
+    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, win: usize) -> anyhow::Result<()> {
         launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
-        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32);
+        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
         Ok(())
     }
 
@@ -1432,6 +1518,259 @@ mod tests {
                       at / (nh * hd), (at / hd) % nh, at % hd, want[at]);
             assert!(worst < 5e-3, "hd {hd}: max |diff| = {worst} at {at}");
         }
+    }
+
+    /// `attn_prefill_gather` on the device against an fp32 CPU reference computed from the same q8 cache words: the
+    /// q8 dequant (`ldkv`'s M == 1: q * d rounded once to f16), fp32 dots over ascending dims and ascending cells, and
+    /// the softmax's rescale. The gather's claim is exactly that order, so the gate is tight (1e-4, f32 noise). The
+    /// masked tile path is run on the same inputs only to print the gap: it rounds q and the softmax weights to f16
+    /// (its own masked and unmasked branches differ by the same amount), so bit-exact parity with it is not a
+    /// property a plain-fp32 gather can have; see the line below.
+    #[test]
+    fn attn_prefill_gather_matches() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        // The cache layout is the build's (f16 unless STRATA_KV_Q8 is set): the gather and the reference both read
+        // it back through ldkv's matching branch.
+        let q8 = crate::cuda::kv_q8();
+        let (nh, nkv, hd, t) = (24usize, 2usize, 256usize, 64usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut st = 7u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        let q: Vec<f32> = (0..t * nh * hd).map(|_| rnd()).collect();
+        let rows = t * nkv;
+        let row_w = if q8 { hd * 17 / 32 } else { hd };
+        let mut kc = vec![0u16; rows * row_w];
+        let mut vc = vec![0u16; rows * row_w];
+        for dst in [&mut kc, &mut vc] {
+            for r in 0..rows {
+                if q8 {
+                    for b in 0..hd / 32 {
+                        dst[r * row_w + hd / 2 + b] = half_q8((rnd().abs() + 0.05) * 0.01);
+                        for i in 0..16 {
+                            let (lo, hi) = ((rnd() * 25.0) as u8, (rnd() * 25.0) as u8);
+                            dst[r * row_w + b * 16 + i] = lo as u16 | ((hi as u32) << 16) as u16;
+                        }
+                    }
+                } else {
+                    for d in 0..hd { dst[r * row_w + d] = half_q8(rnd() * 0.1); }
+                }
+            }
+        }
+        let h2 = |buf: &[u16], r: usize, kh: usize, d: usize| -> f32 {
+            let row = (r * nkv + kh) * row_w;
+            if q8 {
+                let sc = half::f16::from_bits(buf[row + hd / 2 + d / 32]).to_f32();
+                let w = buf[row + (d / 32) * 16 + ((d % 32) / 2)];
+                let qv = if d & 1 == 0 { (w & 0xff) as i8 } else { (w >> 8) as i8 };
+                half::f16::from_f32(qv as f32 * sc).to_f32()
+            } else { half::f16::from_bits(buf[row + d]).to_f32() }
+        };
+        // Cell lists: whole 4-cell blocks (the mask's granularity), ascending, up to sst's 2052 cells; row 0 keeps its
+        // block 0 so no row has an empty list (qsa_select never writes one).
+        let sst = 1 + 2052 + 4;
+        let nbs = (t / 4 + 1).div_ceil(32);
+        let mw = (nbs + 1).div_ceil(32);
+        let mut sel = vec![0i32; t * sst];
+        for r in 0..t {
+            if r % 16 == 15 { sel[r * sst] = -1; continue; }  // a dense row (qsa_select's count -1)
+            let cells: Vec<i32> = (0..=r as i32 / 4).filter(|&b| b == 0 || b % 5 != 0)
+                .flat_map(|b| [4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3]).filter(|&c| c <= r as i32).take(2052).collect();
+            sel[r * sst] = cells.len() as i32;
+            sel[r * sst + 1..r * sst + 1 + cells.len()].copy_from_slice(&cells);
+        }
+        // CPU reference: fp32 dots in the gather's order, then the online softmax's final normalization.
+        let mut cpu = vec![0f32; q.len()];
+        for r in 0..t {
+            let dense = sel[r * sst] < 0;
+            let n = if dense { r + 1 } else { sel[r * sst] as usize };
+            let own: Vec<i32> = (0..=r as i32).collect();
+            let cells: &[i32] = if dense { &own } else { &sel[r * sst + 1..r * sst + 1 + n] };
+            for h in 0..nh {
+                let kh = h / (nh / nkv);
+                let qrow = &q[r * nh * hd + h * hd..r * nh * hd + (h + 1) * hd];
+                let mut sc = vec![0f32; n];
+                for (j, &c) in cells.iter().enumerate() {
+                    let mut a = 0f32;
+                    for d in 0..hd { a += qrow[d] * h2(&kc, c as usize, kh, d); }
+                    sc[j] = a * scale;
+                }
+                let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let e: Vec<f32> = sc.iter().map(|&s| (s - mx).exp()).collect();
+                let den: f32 = e.iter().sum();
+                for d in 0..hd {
+                    let mut a = 0f32;
+                    for (j, &c) in cells.iter().enumerate() { a += e[j] * h2(&vc, c as usize, kh, d); }
+                    cpu[r * nh * hd + h * hd + d] = a / den;
+                }
+            }
+        }
+        let (gq, gk, gv) = (g.alloc(4 * q.len()).unwrap(), g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap());
+        let (go, gsel) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * sel.len()).unwrap());
+        let gs = g.alloc(4).unwrap();
+        g.put(&q, &gq, 0).unwrap();
+        g.put(&kc, &gk, 0).unwrap();
+        g.put(&vc, &gv, 0).unwrap();
+        g.put(&sel, &gsel, 0).unwrap();
+        g.put(&[0i32], &gs, 0).unwrap();
+        g.attn_prefill_gather(gq.addr(), gk.addr(), gv.addr(), 0, go.addr(), gs.addr(), t, nh, nkv, hd, scale, gsel.addr(), sst).unwrap();
+        g.sync().unwrap();
+        let gather: Vec<f32> = g.get(&go, 0, q.len()).unwrap();
+        let rel = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        // The masked tile path on the same cells (mask bits for their 4-cell blocks), for the printed comparison.
+        let mut mask = vec![0u32; t.next_multiple_of(64) * mw];
+        for r in 0..t {
+            if sel[r * sst] < 0 { for c in 0..=r { mask[r * mw + (c >> 7)] |= 1u32 << ((c >> 2) & 31); } continue; }
+            for j in 0..sel[r * sst] as usize { let c = sel[r * sst + 1 + j] as usize; mask[r * mw + (c >> 7)] |= 1u32 << ((c >> 2) & 31); }
+        }
+        let (gm, gt) = (g.alloc(4 * mask.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
+        g.put(&mask, &gm, 0).unwrap();
+        g.attn_prefill_m(gq.addr(), gk.addr(), gv.addr(), 0, gt.addr(), gs.addr(), t, nh, nkv, hd, scale, gm.addr(), mw, 0, 0).unwrap();
+        g.sync().unwrap();
+        let tile: Vec<f32> = g.get(&gt, 0, q.len()).unwrap();
+        let (wg, wt) = (rel(&gather, &cpu), rel(&tile, &cpu));
+        eprintln!("gather vs the fp32 reference: {:e}; the f16-rounded tile path vs it: {:e}; gather vs tile: {:e} ({} of {} values differ)",
+                  wg, wt, rel(&gather, &tile), gather.iter().zip(&tile).filter(|(a, b)| a.to_bits() != b.to_bits()).count(), q.len());
+        assert!(wg < 1e-4, "gather vs the fp32 reference: max |diff| = {wg} (the tile path is {wt})");
+    }
+
+    /// The decode attention's two regimes on one set of inputs. `attn_decode_gqa` (from `ATT_GQA_MIN` on) reads each
+    /// K/V row once for G query heads; `attn_decode` serves one head a block. Both are the same fp32 dots over the same
+    /// rows, so the GQA output must match the one-head output to f32 noise at any depth; this test exists because the
+    /// DFlash2 drafter (nh 32, nkv 8, G 4, hd 128) produced garbage above 2048 positions through the GQA path.
+    #[test]
+    fn attn_decode_gqa_matches_one_head_above_the_switch() {
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let q8 = crate::cuda::kv_q8();
+        let (nh, nkv, hd) = (32usize, 8usize, 128usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut st = 11u32;
+        let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+        for &depth in &[1500usize, 2100, 5000] {
+            let rows = depth + 8;
+            let row_w = if q8 { hd * 17 / 32 } else { hd };
+            let mk = |rnd: &mut dyn FnMut() -> f32| -> Vec<u16> {
+                let mut v = vec![0u16; rows * nkv * row_w];
+                for r in 0..rows * nkv {
+                    if q8 {
+                        for b in 0..hd / 32 {
+                            v[r * row_w + hd / 2 + b] = half::f16::from_f32((rnd().abs() + 0.05) * 0.01).to_bits();
+                            for i in 0..16 {
+                                let (lo, hi) = ((rnd() * 25.0) as u8, (rnd() * 25.0) as u8);
+                                v[r * row_w + b * 16 + i] = lo as u16 | ((hi as u32) << 16) as u16;
+                            }
+                        }
+                    } else {
+                        for d in 0..hd { v[r * row_w + d] = half::f16::from_f32(rnd() * 0.1).to_bits(); }
+                    }
+                }
+                v
+            };
+            let kc = mk(&mut rnd);
+            let vc = mk(&mut rnd);
+            let pos = depth - 1;
+            let mut outs = Vec::new();
+            for gq_min in [i32::MAX, 0] {
+                let q: Vec<f32> = (0..nh * hd).map(|_| rnd()).collect();
+                let gq = g.alloc(4 * q.len()).unwrap();
+                let gk = g.alloc(2 * kc.len()).unwrap();
+                let gv = g.alloc(2 * vc.len()).unwrap();
+                // One split covers every case: ATT_SPLITS_1 (16) below the switch and ATT_SPLITS (32) above it, so the
+                // merge reads whatever the kernel wrote (a 16-split buffer under a 32-split merge reads as zeros).
+                let ns = 32;
+                let gp = g.alloc(4 * nh * ns * (hd + 2)).unwrap();
+                let go = g.alloc(4 * q.len()).unwrap();
+                let gs = g.alloc(8).unwrap();
+                g.put(&q, &gq, 0).unwrap();
+                g.put(&kc, &gk, 0).unwrap();
+                g.put(&vc, &gv, 0).unwrap();
+                g.put(&[pos as i32, 0], &gs, 0).unwrap();
+                let zero = vec![0f32; nh * ns * (hd + 2)];
+                g.put(&zero, &gp, 0).unwrap();
+                g.attn_decode_gq(gq.addr(), gk.addr(), gv.addr(), 0, go.addr(), gp.addr(), gs.addr(), nh, nkv, hd, scale, gq_min, 1, 0, 0).unwrap();
+                g.sync().unwrap();
+                outs.push(g.get::<f32>(&go, 0, q.len()).unwrap());
+            }
+            let d = outs[0].iter().zip(&outs[1]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            let mag = outs[0].iter().map(|v| v.abs()).fold(0f32, f32::max);
+            eprintln!("depth {depth}: one-head vs gqa max |diff| = {d:e}, max |out| = {mag:e}");
+            assert!(d < 1e-4 * mag.max(1.0), "depth {depth}: the two decode-attention regimes disagree: {d:e} against |out| {mag:e}");
+        }
+    }
+
+    fn half_q8(f: f32) -> u16 { half::f16::from_f32(f).to_bits() }
+
+    /// `attn_prefill_t` with a QSA block mask, against the dense kernel run on the keys the mask keeps. The mask drops
+    /// the same 4-key blocks for every row, so taking those keys (and the query rows at their positions) out of Q, K
+    /// and V gives a dense problem whose causal rows see exactly what the masked rows see. Rows below the first
+    /// dropped block see an unchanged set; rows past it see the kept keys only. The dropped blocks sit in odd 16-key
+    /// tiles at head_dim 256 (the HIP build's tile depth), where the mask byte must be read relative to the tile.
+    #[test]
+    fn attn_prefill_mask_matches_dense_on_kept_keys() {
+        use half::f16;
+        let Ok(gpu) = Gpu::new(0) else { eprintln!("skipping: no HIP device"); return };
+        let g: &dyn Backend = &gpu;
+        let (nh, nkv, t) = (4usize, 2usize, 200usize);
+        // Blocks 8 (keys 32..35, an even 16-key tile), 13 (keys 52..55, odd tile k0 48) and 37 (keys 148..151, odd
+        // tile k0 144, mask word 1).
+        let drop = [8usize, 13, 37];
+        let kept: Vec<usize> = (0..t).filter(|p| !drop.contains(&(p >> 2))).collect();
+        let tc = kept.len();
+        let mw = t.div_ceil(128) + 1;  // one spare word, so a wrong row stride shows
+        let rows = t.div_ceil(64) * 64;  // the kernel reads mask rows for the query tile padding too
+        let mut mask = vec![!0u32; rows * mw];
+        for r in 0..rows {
+            for &b in &drop { mask[r * mw + (b >> 5)] &= !(1u32 << (b & 31)); }
+        }
+        let mut fails = Vec::new();
+        for hd in [128usize, 256] {
+            let scale = 1.0 / (hd as f32).sqrt();
+            let mut st = 7u32;
+            let mut rnd = || { st = st.wrapping_mul(1664525).wrapping_add(1013904223); (st >> 9) as f32 / 8388608.0 - 0.5 };
+            let q: Vec<f32> = (0..t * nh * hd).map(|_| rnd()).collect();
+            let kh: Vec<u16> = (0..t * nkv * hd).map(|_| f16::from_f32(rnd()).to_bits()).collect();
+            let vh: Vec<u16> = (0..t * nkv * hd).map(|_| f16::from_f32(rnd()).to_bits()).collect();
+            let pick = |src: &[u16], w: usize| -> Vec<u16> { kept.iter().flat_map(|&p| src[p * w..(p + 1) * w].iter().copied()).collect() };
+            let qc: Vec<f32> = kept.iter().flat_map(|&p| q[p * nh * hd..(p + 1) * nh * hd].iter().copied()).collect();
+            let (kc, vc) = (pick(&kh, nkv * hd), pick(&vh, nkv * hd));
+            let run = |q: &[f32], k: &[u16], v: &[u16], n: usize, qm: &[u32]| -> Vec<f32> {
+                let gq = g.alloc(4 * q.len()).unwrap();
+                let gk = g.alloc(2 * k.len()).unwrap();
+                let gv = g.alloc(2 * v.len()).unwrap();
+                let go = g.alloc(4 * q.len()).unwrap();
+                let gs = g.alloc(4).unwrap();
+                let gm = g.alloc(4 * qm.len().max(1)).unwrap();
+                g.put(q, &gq, 0).unwrap();
+                g.put(k, &gk, 0).unwrap();
+                g.put(v, &gv, 0).unwrap();
+                g.put(&[0i32], &gs, 0).unwrap();
+                let (qma, mwa) = if qm.is_empty() { (0, 0) } else { g.put(qm, &gm, 0).unwrap(); (gm.addr(), mw) };
+                g.attn_prefill_m(gq.addr(), gk.addr(), gv.addr(), 0, go.addr(), gs.addr(), n, nh, nkv, hd, scale, qma, mwa, 0, 0).unwrap();
+                g.sync().unwrap();
+                g.get(&go, 0, q.len()).unwrap()
+            };
+            let dense = run(&q, &kh, &vh, t, &[]);
+            let all = run(&q, &kh, &vh, t, &vec![!0u32; rows * mw]);
+            let masked = run(&q, &kh, &vh, t, &mask);
+            let want = run(&qc, &kc, &vc, tc, &[]);
+            // An all-kept mask takes the same path as no mask: bitwise.
+            let same = dense.iter().zip(&all).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            if same > 0 { fails.push(format!("hd {hd}: all-kept mask differs from qm = 0 in {same} values")); }
+            let mut worst = 0f32;
+            for (ci, &p) in kept.iter().enumerate() {
+                let w = nh * hd;
+                let d = masked[p * w..(p + 1) * w].iter().zip(&want[ci * w..(ci + 1) * w]).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                worst = worst.max(d);
+                if d > 5e-3 {
+                    eprintln!("hd {hd} row {p} (16-key tile {}, sees {} dropped blocks): max |diff| = {d:e}", p / 16,
+                              drop.iter().filter(|&&b| 4 * b <= p).count());
+                }
+            }
+            eprintln!("hd {hd}: masked vs dense-on-kept-keys max |diff| = {worst:e}");
+            if worst >= 5e-3 { fails.push(format!("hd {hd}: masked rows differ from the dense reference by {worst}")); }
+        }
+        assert!(fails.is_empty(), "{fails:?}");
     }
 
     /// The desktop's VRAM is found on the card the device runs on, through its PCI address, and through the VRAM

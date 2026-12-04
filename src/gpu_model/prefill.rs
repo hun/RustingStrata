@@ -12,6 +12,41 @@ use crate::weights::Prefetch;
 /// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
 const STAGE: usize = 16;
 
+/// `STRATA_ZERO_COPY_EXPERTS=1`: the GEMMs of a missed expert read its weights in place, from the file pages
+/// `STRATA_MLOCK_EXPERTS` registered with the device (`Backend::host_ptr`, HIP only), instead of a staged copy.
+/// Off by default because it is slower. A direct read moves the same bytes over the link as the copy (an expert's
+/// second 128-slot tile comes from the cache), but kernel reads reach ~11.8 GB/s against the DMA's 14.1, and blocks
+/// waiting on the bus hold the CUs that the resident experts' tiles would use. RX 9070 XT on PCIe 3.0 x16, this step loop
+/// on 10 GB of Qwen3.8-Flash-Next UD-IQ4_XS experts with a 4096-token chunk's slot counts: 2.91 ms a step staged,
+/// 4.18 in place. Prefill, two runs each: pp 9000 953/1023 tok/s staged, 879/906 in place; pp 32000 1005/1001
+/// staged, 894/892 in place. The logits are bit-identical either way.
+static ZERO_COPY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_ZERO_COPY_EXPERTS").is_some_and(|v| v != "0"));
+
+/// Starting share of a prompt chunk's missed experts that the CPU runs (`GpuModel::cpu_frac_pf`), where the layers
+/// settle (0.4-0.6); --fixed-experts keeps it. Qwen3.8-Flash-Next UD-IQ4_XS, RX 9070 XT on PCIe 3.0, 8-core Ryzen,
+/// 4096-token chunks, against STRATA_CPU_FRAC=0: pp 4096 1291 against 1042 tok/s, pp 9000 1153/1152 against 1024/1024.
+/// At pp 32000 the totals swung 550-1100 tok/s on a busy machine either way; the one undisturbed pair ran every chunk
+/// 0.3-0.5 s faster with the share (1085 against 990). A light missed expert costs the CPU ~0.1 ms, the link ~0.19 ms
+/// (2.7 MB at 14 GB/s); a single global share taking the last ids instead lost (879 at pp 9000), at ~60 us a row.
+pub(super) const PF_CPU_FRAC: f64 = 0.4;
+
+/// `STRATA_PREFILL_CPU=1`: a prompt chunk gives the CPU a share of its missed experts (`PF_CPU_FRAC`). Off by default:
+/// which side computes an expert changes its rounding, so greedy output may differ from the all-GPU prefill, and the
+/// share follows timing unless `--fixed-experts` or `STRATA_CPU_FRAC` holds it. A batch step's share is not affected.
+static PREFILL_CPU: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_PREFILL_CPU").is_some_and(|v| v != "0"));
+
+/// Take the `n` experts of `missed` (sorted by id) with the fewest (token, expert) pairs, `pairs(e)`, out of it for
+/// the CPU, and return them sorted by id. `missed` keeps the rest in id order, which the staging runs rely on. The CPU's
+/// time and the rows it uploads grow with the pairs, while the link's cost is about the same for every expert.
+fn take_cpu_share(missed: &mut Vec<usize>, n: usize, pairs: impl Fn(usize) -> usize) -> Vec<usize> {
+    let mut by = missed.clone();
+    by.sort_by_key(|&e| (pairs(e), e));
+    let mut cpu = by[..n.min(by.len())].to_vec();
+    cpu.sort_unstable();
+    missed.retain(|e| cpu.binary_search(e).is_err());
+    cpu
+}
+
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
 /// hyper-connection read and PLE temporaries (`xn` .. `pv`), which run outside both.
 struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, hr: usize,
@@ -21,6 +56,8 @@ pub(super) struct Scratch {
     pub chunk: usize,
     lay: Lay,
     slab: Buf,
+    /// `Some(len)` when the slab is a view of `len` lent bytes (not this scratch's own allocation).
+    lent: Option<usize>,
     /// `[chunk, 3 * n_embd]` hidden states captured before EAGLE3 `extract_layers`.
     feat: Option<Buf>,
     /// `[chunk, n_ids * n_embd]` post-layer hidden states captured for DFlash `target_layer_ids`.
@@ -34,20 +71,10 @@ pub(super) struct Scratch {
 }
 
 impl Scratch {
-    pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
+    /// The layout of the slab for `chunk` tokens: the offsets and the slab length in floats. Shared by `new` and
+    /// `new_lent` so the two cannot disagree; `Lay` is identical either way.
+    fn layout(m: &Model, chunk: usize) -> (Lay, usize) {
         let c = &m.cfg;
-        let mut stage_bytes = 0;
-        let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
-        for il in 0..max_il {
-            if il < c.n_layer && !c.is_moe_layer(il) { continue; }
-            let mut b = 0;
-            for name in MATS {
-                if let Ok(t) = m.w.layer(il, name) {
-                    b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
-                }
-            }
-            stage_bytes = stage_bytes.max(b);
-        }
         let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
         let (nv, kv, channels) = (c.ssm_dt_rank, c.n_head_kv * c.head_dim, c.ssm_d_inner + 2 * c.ssm_n_group * c.ssm_d_state);
         let q = c.n_head * c.head_dim;
@@ -84,19 +111,89 @@ impl Scratch {
             (hg, mix, mo) = (take(md), take(ne), take(ne));
             total = at;
         }
-        let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
-        Ok(Scratch {
-            chunk, lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
-            slab: gpu.zeros::<f32>(total)?,
-            feat: if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
-            dflash_feat: c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
-            dflash_mean: if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
-            ints: gpu.zeros::<i32>(3 * chunk * k)?, tiles: gpu.zeros::<u64>(2 * n_tiles)?,
-            staging: gpu.zeros::<u8>(if c.is_moe() { 3 * STAGE * stage_bytes } else { 0 })?,
-        })
+        (Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb }, total)
     }
 
-    /// Bytes of VRAM this scratch takes.
+    /// Bytes of the slab (the one big buffer) this model needs for `chunk`: the amount `lend` asks for.
+    pub fn slab_bytes(m: &Model, chunk: usize) -> usize { 4 * Self::layout(m, chunk).1 }
+
+    /// Bytes of the small buffers beside the slab (the slab itself excluded): what `new`/`new_lent` allocate
+    /// besides it. Pure, so the load can subtract it from the cache's budget before allocating anything.
+    pub fn small_bytes(m: &Model, chunk: usize) -> usize {
+        let c = &m.cfg;
+        let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
+        let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+        (if c.eagle3.is_some() { 3 * ne * chunk * 4 } else { 0 })
+            + c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk) * 4
+            + if c.dflash.is_some() && c.hc_n > 0 { ne * chunk * 4 } else { 0 }
+            + 3 * chunk * k * 4
+            + 2 * n_tiles * 8
+            + if c.is_moe() { 3 * STAGE * Self::stage_bytes(m) } else { 0 }
+    }
+
+    /// The largest expert slot of the model's MoE layers: one staged group holds `STAGE` of them.
+    fn stage_bytes(m: &Model) -> usize {
+        let c = &m.cfg;
+        let mut stage_bytes = 0;
+        let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
+        for il in 0..max_il {
+            if il < c.n_layer && !c.is_moe_layer(il) { continue; }
+            let mut b = 0;
+            for name in MATS {
+                if let Ok(t) = m.w.layer(il, name) {
+                    b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
+                }
+            }
+            stage_bytes = stage_bytes.max(b);
+        }
+        stage_bytes
+    }
+
+    /// The small buffers beside the slab (the slab itself excluded).
+    fn small(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<(Option<Buf>, Option<Buf>, Option<Buf>, Buf, Buf, Buf)> {
+        let c = &m.cfg;
+        let mut stage_bytes = 0;
+        let max_il = if c.n_nextn > 0 && c.eagle3.is_none() { c.n_layer + 1 } else { c.n_layer };
+        for il in 0..max_il {
+            if il < c.n_layer && !c.is_moe_layer(il) { continue; }
+            let mut b = 0;
+            for name in MATS {
+                if let Ok(t) = m.w.layer(il, name) {
+                    b = (b + t.expert(0, c.n_expert).data.len()).next_multiple_of(16); // as ExpertCache lays out a slot
+                }
+            }
+            stage_bytes = stage_bytes.max(b);
+        }
+        let (ne, k) = (c.n_embd, c.n_expert_used.max(1));
+        let n_tiles = 3 * (chunk * k / GEMM_BM + 2 * c.n_expert);
+        Ok((
+            if c.eagle3.is_some() { Some(gpu.zeros::<f32>(3 * ne * chunk)?) } else { None },
+            c.dflash.as_ref().map(|dc| gpu.zeros::<f32>(dc.target_layer_ids.len() * ne * chunk)).transpose()?,
+            if c.dflash.is_some() && c.hc_n > 0 { Some(gpu.zeros::<f32>(ne * chunk)?) } else { None },
+            gpu.zeros::<i32>(3 * chunk * k)?, gpu.zeros::<u64>(2 * n_tiles)?,
+            gpu.zeros::<u8>(if c.is_moe() { 3 * STAGE * stage_bytes } else { 0 })?,
+        ))
+    }
+
+    pub fn new(m: &Model, gpu: &dyn Backend, chunk: usize) -> anyhow::Result<Scratch> {
+        let (lay, total) = Self::layout(m, chunk);
+        let (feat, dflash_feat, dflash_mean, ints, tiles, staging) = Self::small(m, gpu, chunk)?;
+        Ok(Scratch { chunk, lay, slab: gpu.zeros::<f32>(total)?, lent: None, feat, dflash_feat, dflash_mean, ints, tiles, staging })
+    }
+
+    /// A scratch whose slab (the big region, `slab_bytes`) is a non-owning view of `bytes` of device memory at
+    /// `addr` — expert-cache bytes lent by `ExpertCache::lend`. The view must never be freed as owned: `Buf::new`
+    /// with an `()` owner holds no allocation (backend.rs:26-30), so dropping this `Scratch` frees nothing. The
+    /// small buffers (staging and the per-chunk lists) are allocated normally: they are not part of a pool's tail
+    /// and are small next to the slab.
+    pub fn new_lent(m: &Model, gpu: &dyn Backend, chunk: usize, addr: u64, bytes: usize) -> anyhow::Result<Scratch> {
+        let (lay, total) = Self::layout(m, chunk);
+        anyhow::ensure!(bytes >= 4 * total, "prefill scratch: {bytes} bytes lent, {total} floats needed");
+        let (feat, dflash_feat, dflash_mean, ints, tiles, staging) = Self::small(m, gpu, chunk)?;
+        Ok(Scratch { chunk, lay, slab: Buf::new(addr, 4 * total, ()), lent: Some(bytes), feat, dflash_feat, dflash_mean, ints, tiles, staging })
+    }
+
+    /// Bytes of VRAM this scratch takes, the slab included (a lent slab is the cache's, not the scratch's own).
     pub fn bytes(&self) -> usize {
         self.slab.len()
             + self.feat.as_ref().map_or(0, Buf::len)
@@ -104,6 +201,12 @@ impl Scratch {
             + self.ints.len()
             + self.tiles.len()
             + self.staging.len()
+    }
+
+    /// The bytes this scratch allocated itself: `bytes` less the slab when it is a lent view (an `()` owner holds
+    /// no allocation — backend.rs:26-30). What the load line's scratch term counts when the pool holds the slab.
+    pub fn own_bytes(&self) -> usize {
+        self.bytes() - self.lent.map_or(0, |_| self.slab.len())
     }
 }
 
@@ -143,13 +246,15 @@ impl GpuModel<'_> {
         let Some(chunk) = self.pf.as_ref().map(|p| p.chunk) else { return short(self) };
         if tokens.len() < self.short { return short(self); }
         anyhow::ensure!(self.pos + tokens.len() <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
-        self.kv_need(self.cur, self.pos + tokens.len())?;
+        // The whole prompt's K/V at once, or a window when it does not fit (each chunk then makes its own room).
+        self.kv_reserve(self.pos + tokens.len())?;
         // STRATA_PF_ADAPT=N: place the hot experts after every N-th chunk of a long prompt, not only after all of it,
         // so the later chunks run with the placement the first ones showed (0 = off, the default; untested on real hardware).
         let every = std::env::var("STRATA_PF_ADAPT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let nchunks = tokens.len().div_ceil(chunk);
         for (i, ch) in tokens.chunks(chunk).enumerate() {
             if i > 0 { between(self)?; }
+            self.kv_room(ch.len())?;
             self.prefill_chunk(ch, None, None)?;
             crate::term::prefilled(ch.len());
             if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
@@ -267,6 +372,8 @@ impl GpuModel<'_> {
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
+        // A slot whose K/V slid (`kv_reserve`) holds no prefix any prompt could reuse: it starts over.
+        if self.windowed(self.cur) { self.reset()?; }
         let (hit, own) = (self.saved_ids.len(), self.owner);
         let stashed = self.sys.as_ref().filter(|_| self.sys_owner == own).map_or(0, |s| if tokens[..keep].starts_with(&s.3) { s.3.len() } else { 0 });
         let extends = hit > 0 && hit >= stashed && self.saved_owner == own && tokens[..keep].starts_with(&self.saved_ids);
@@ -414,7 +521,7 @@ impl GpuModel<'_> {
         let d = c.hc_n.max(1) * ne;
         g.put(emb, &pf.slab, 0)?;
         if !pe.is_empty() { g.put(pe, &pf.slab, pf.lay.emb)?; }
-        g.put(&[self.pos as i32, 0], &self.step_buf, 0)?;
+        g.put(&[self.kv_row(self.pos) as i32, 0], &self.step_buf, 0)?;
         g.put(&[self.pos as i32 + self.rope_offset, 0], &self.rope_buf, 0)?;
         let mut step = self.step_buf.addr();
         let mut rope = self.rope_buf.addr();
@@ -429,6 +536,14 @@ impl GpuModel<'_> {
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
+        // The QSA rows of this chunk are cell lists and the gather kernel attends them, from `QSA_GATHER_MIN` prompt
+        // positions on (a shorter prompt is faster on the tile sweep). `STRATA_QSA_GATHER=N` moves the threshold and
+        // `STRATA_QSA_GATHER=0` turns the gather off; that switch is the same-binary A/B instrument.
+        let gather = match std::env::var("STRATA_QSA_GATHER").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            Some(0) => false,
+            Some(n) => self.pos + t >= n,
+            None => self.pos + t >= super::QSA_GATHER_MIN,
+        } && self.kv_window().0 == 0;  // the gather kernel has no window: a windowed slot takes the mask path
         // The draft head runs as one more layer on the chunk while it is in step with the main model.
         let fill = self.mtp_synced();
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
@@ -594,6 +709,9 @@ impl GpuModel<'_> {
                     g.gemm_dense(o, t, rot(at(l.d), nh * hd, 0, t)?, nh * hd, mx, ne, mact | BATCHED)?;
                 }
                 Mixer::Attn { q, k, v, qn, kn, o, kc, vc, qsa, sink } => {
+                    // A sliding K/V window (`kv_reserve`): `step` holds rows, the draft head's layer keeps positions.
+                    let (kw, kd) = if il < c.n_layer { self.kv_window() } else { (0, 0) };
+                    let win = super::win_min(c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0), kw);
                     let (kraw, kk, vv) = (at(l.c), at(l.c + n * kv), at(l.c + 2 * n * kv));
                     let qs = if c.q_gate { 2 * hd } else { hd };
                     let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
@@ -606,28 +724,35 @@ impl GpuModel<'_> {
                     if use_rope { self.rope_chunk(kk, hd, t, nkv, rope)?; }
                     g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
                     // QSA: region c (free after kv_store) holds the raw indexer keys, raw queries and normed queries.
-                    let (qm, mw) = match (qsa, &self.qsa) {
+                    // Under `gather` the QSA rows are prefill's own cell lists instead of a block mask (same binary,
+                    // the mask path as the default A/B side).
+                    let (qm, mw, qsel) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
                             let (dq, nq) = (super::QSA_D, super::QSA_H * super::QSA_D);
                             g.gemm_dense(&a.kp, t, h, ne, ik, dq, 0)?;
                             g.gemm_dense(&a.qp, t, h, ne, iq, nq, SAME_X)?;
-                            g.qsa_pool(ik, a.ring, a.pool.addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps)?;
+                            g.qsa_pool(ik, a.ring, a.pool.addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps, kd)?;
                             // Rows with at most `top` complete blocks attend densely: no mask while all of them do.
                             if self.pos + t >= super::QSA_POOL * (b.top + 1) {
                                 g.rms_norm(iq, dq, a.qn.ptr, iqn, dq, dq, t * super::QSA_H, eps)?;
                                 g.rope_neox(iqn, dq, t * super::QSA_H, super::QSA_H, c.n_rot, rope, c.rope_base)?;
                                 for r0 in (0..t).step_by(super::QSA_ROWS) {
-                                    g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool.addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
-                                                 step, r0, super::QSA_ROWS.min(t - r0), b.nbs, b.top, 0, b.mw)?;
+                                    let rows = super::QSA_ROWS.min(t - r0);
+                                    if gather {
+                                        g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool.addr(), b.score.addr(), b.sel.addr() + (4 * r0 * b.sst) as u64,
+                                                     0, step, r0, rows, b.nbs, b.top, b.sst, 0, win)?;
+                                    } else {
+                                        g.qsa_select(iqn + (4 * r0 * nq) as u64, a.pool.addr(), b.score.addr(), 0, b.mask.addr() + (4 * r0 * b.mw) as u64,
+                                                     step, r0, rows, b.nbs, b.top, 0, b.mw, win)?;
+                                    }
                                 }
-                                (b.mask.addr(), b.mw)
-                            } else { (0, 0) }
+                                if gather { (0, 0, (b.sel.addr(), b.sst)) } else { (b.mask.addr(), b.mw, (0, 0)) }
+                            } else { (0, 0, (0, 0)) }
                         }
-                        _ => (0, 0),
+                        _ => (0, 0, (0, 0)),
                     };
                     let sink_addr = sink.as_ref().map_or(0, |s| s.ptr);
-                    let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
                     let (kca, vca) = match &self.kv_stage {
                         Some((sk, sv)) if crate::host_attn::on_host(il) => {
                             let bytes = (g.kv_words((self.pos + t) * kv) * 2).min(sk.len());
@@ -637,7 +762,15 @@ impl GpuModel<'_> {
                         }
                         _ => (kc[self.cur].addr(), vc[self.cur].addr()),
                     };
-                    g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                    if qsel.0 != 0 {
+                        // head_dim 256 with no sink or window on this model; a batch step keeps the mask path (its KV
+                        // lives in the per-row table, not this slot's cache, and rows never take the gather gate).
+                        anyhow::ensure!(hd == 256 && sink_addr == 0 && win == 0, "QSA gather prefill: head_dim {hd}, sink or window");
+                        g.attn_prefill_gather(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd,
+                                              1.0 / (hd as f32).sqrt(), qsel.0, qsel.1)?;
+                    } else {
+                        g.attn_prefill_m(at(l.b), kca, vca, if c.q_gate { at(l.a) } else { 0 }, at(l.d), step, t, nh, nkv, hd, 1.0 / (hd as f32).sqrt(), qm, mw, sink_addr, win)?;
+                    }
                     probe(&mut tr, "q", &pf.slab, at(l.a), nh * qs, t)?;
                     probe(&mut tr, "k", &pf.slab, kk, kv, t)?;
                     probe(&mut tr, "v", &pf.slab, vv, kv, t)?;
@@ -734,16 +867,45 @@ impl GpuModel<'_> {
                     let (pool, stride) = cache.base(lx);
                     let used = |e: &usize| off[e + 1] > off[*e];
                     let mut missed: Vec<usize> = (0..c.n_expert).filter(used).filter(|&e| cache.slot(il, e) < 0).collect();
-                    // A batch step: the CPU runs a share of the missed experts (each read once for all rows, in RAM)
-                    // beside the resident GEMMs, and the rest are staged over PCIe as in a prompt. The share follows
-                    // whichever side finishes first (`cpu_frac`); STRATA_CPU_FRAC fixes it. Qwen3.6-35B-A3B UD-Q2_K_XL,
-                    // RTX 3060, 28 clients with --fixed-experts: all on the CPU 96-100 tok/s, the balanced share 167-168.
+                    // The CPU runs a share of the missed experts (each read once for all its rows, in RAM) beside the
+                    // GPU's GEMMs, and the rest are staged over PCIe. The share follows whichever side finishes first
+                    // (`cpu_frac` for a batch step, `cpu_frac_pf` per layer for a prompt chunk); STRATA_CPU_FRAC fixes
+                    // both, and STRATA_CPU_FRAC=0 leaves a prompt chunk on the staged path alone.
+                    // A batch step, Qwen3.6-35B-A3B UD-Q2_K_XL, RTX 3060, 28 clients with --fixed-experts: all on the
+                    // CPU 96-100 tok/s, the balanced share 167-168. A prompt chunk: see `PF_CPU_FRAC`.
+                    let fixed: Option<f64> = std::env::var("STRATA_CPU_FRAC").ok().and_then(|v| v.parse().ok());
+                    // A prompt chunk of the main model's layers (the draft head's layer stays on the GPU), and only
+                    // under STRATA_PREFILL_CPU=1 (`PREFILL_CPU`).
+                    let pf_cpu = *PREFILL_CPU && rows.is_none() && il < c.n_layer && c.hadamard.is_none() && !missed.is_empty();
+                    let n_missed = missed.len();
+                    // cpu: the CPU's experts, the token rows of h it reads (sorted) and those rows.
                     let cpu = if rows.is_some() && c.hadamard.is_none() && !missed.is_empty() {
                         let hv = g.get::<f32>(&pf.slab, l.h, t * ne)?;
-                        let frac: f64 = std::env::var("STRATA_CPU_FRAC").ok().and_then(|v| v.parse().ok()).unwrap_or(self.cpu_frac);
-                        let keep = missed.len() - (missed.len() as f64 * frac).round() as usize;
-                        Some((missed.split_off(keep), hv.chunks_exact(ne).map(<[f32]>::to_vec).collect::<Vec<_>>()))
+                        let keep = missed.len() - (missed.len() as f64 * fixed.unwrap_or(self.cpu_frac)).round() as usize;
+                        Some((missed.split_off(keep), (0..t).collect::<Vec<_>>(), hv))
+                    } else if pf_cpu {
+                        let n_cpu = (missed.len() as f64 * fixed.unwrap_or(self.cpu_frac_pf[il])).round() as usize;
+                        if n_cpu == 0 { None } else {
+                            let cm = take_cpu_share(&mut missed, n_cpu, |e| off[e + 1] - off[e]);
+                            let mut need: Vec<usize> = cm.iter().flat_map(|&e| (off[e]..off[e + 1]).map(|s| xrow[s] as usize)).collect();
+                            need.sort_unstable();
+                            need.dedup();
+                            // All of h is ~40 MB at a 4096-token chunk, ~12 ms over the link while the GPU waits. A few
+                            // rows are gathered into `ye` first (free until the down GEMMs write it) and read in one copy.
+                            let hv = if 2 * need.len() > t { need = (0..t).collect(); g.get::<f32>(&pf.slab, l.h, t * ne)? } else {
+                                let mut j = 0;
+                                for run in need.chunk_by(|a, b| *b == a + 1) {
+                                    g.dtod(&pf.slab, 4 * (l.h + run[0] * ne), &pf.slab, 4 * (l.ye + j * ne), 4 * run.len() * ne)?;
+                                    j += run.len();
+                                }
+                                g.get::<f32>(&pf.slab, l.ye, need.len() * ne)?
+                            };
+                            Some((cm, need, hv))
+                        }
                     } else { None };
+                    debug_assert!(cpu.as_ref().is_none_or(|(cm, ..)| cm.iter().all(|e| cache.slot(il, *e) < 0 && missed.binary_search(e).is_err())),
+                                  "a CPU expert is resident or also staged");
+                    debug_assert_eq!(n_missed, missed.len() + cpu.as_ref().map_or(0, |(cm, ..)| cm.len()), "missed experts dropped");
                     if let Some(pre) = &pre {
                         let w: Vec<_> = MATS.iter().map(|name| self.m.w.layer(il, name)).collect::<anyhow::Result<_>>()?;
                         let mut rs: Vec<(usize, usize)> = missed.chunks(STAGE).flat_map(|grp| w.iter().zip(&lx.mats).flat_map(move |(w, mat)| grp.chunk_by(|a, b| *b == a + 1)
@@ -759,8 +921,15 @@ impl GpuModel<'_> {
                     // ids are contiguous there as in the weights and copy in one call.
                     let sp = pf.staging.addr();
                     let half = |j: usize| j % 3 * pf.staging.len() / 3;
+                    // STRATA_ZERO_COPY_EXPERTS: the weights' device addresses in the registered file, when all three are.
+                    let inplace: Option<Vec<u64>> = if *ZERO_COPY {
+                        MATS.iter().map(|name| self.m.w.layer(il, name).ok().and_then(|w| g.host_ptr(w.data))).collect()
+                    } else { None };
                     let staged: Vec<Vec<(usize, [u64; 3])>> = missed.chunks(STAGE).enumerate()
-                        .map(|(j, grp)| grp.iter().enumerate().map(|(i, &e)| (e, lx.mats.each_ref().map(|m| sp + (half(j) + STAGE * m.off + i * m.bytes) as u64))).collect())
+                        .map(|(j, grp)| grp.iter().enumerate().map(|(i, &e)| (e, match &inplace {
+                            Some(b) => [0, 1, 2].map(|mi| b[mi] + (e * lx.mats[mi].bytes) as u64),
+                            None => lx.mats.each_ref().map(|m| sp + (half(j) + STAGE * m.off + i * m.bytes) as u64),
+                        })).collect())
                         .collect();
                     // The resident experts split into one chunk per staged group, of about equal positions, so the
                     // copies run beside them too: step s runs group s - 2 and chunk s beside the copy of group s
@@ -822,6 +991,7 @@ impl GpuModel<'_> {
                         None => (h, SAME_X),
                     };
                     let copy = |j: usize| -> anyhow::Result<()> {
+                        if inplace.is_some() { return Ok(()); }
                         let grp = &staged[j];
                         for (name, mat) in MATS.iter().zip(&lx.mats) {
                             let w = self.m.w.layer(il, name)?;
@@ -842,10 +1012,24 @@ impl GpuModel<'_> {
                     // The CPU experts run on their own thread, beside the host side of the staging copies below.
                     let m = self.m;
                     let cpu_out = std::thread::scope(|sc| -> anyhow::Result<_> {
-                        let job = cpu.as_ref().map(|(cm, hs)| {
+                        let job = cpu.as_ref().map(|(cm, need, hv)| {
                             // Slot s of expert e holds the pair of token xrow[s]; the rows go to `ye` in slot order.
                             let pairs: Vec<(usize, usize, f32)> = { let (xr, of) = (&xrow, &off); cm.iter().flat_map(|&e| (of[e]..of[e + 1]).map(move |s| (xr[s] as usize, e, 0.0))).collect() };
-                            sc.spawn(move || { let t0 = std::time::Instant::now(); let o = crate::cpu_moe::expert_rows(m, il, hs, &pairs); (o, t0.elapsed()) })
+                            sc.spawn(move || {
+                                let t0 = std::time::Instant::now();
+                                // Only the token rows the pairs read, numbered in the order they first appear.
+                                let (mut at, mut hs) = (vec![usize::MAX; t], vec![]);
+                                let pairs: Vec<_> = pairs.into_iter().map(|(r, e, w)| {
+                                    if at[r] == usize::MAX {
+                                        let i = need.binary_search(&r).expect("a CPU pair's row was not read back");
+                                        at[r] = hs.len();
+                                        hs.push(hv[i * ne..(i + 1) * ne].to_vec());
+                                    }
+                                    (at[r], e, w)
+                                }).collect();
+                                let o = crate::cpu_moe::expert_rows(m, il, &hs, &pairs);
+                                (o, t0.elapsed())
+                            })
                         });
                         let t0 = std::time::Instant::now();
                         for ((_, cp), (gu, downs)) in steps.iter().zip(&spans) {
@@ -864,23 +1048,39 @@ impl GpuModel<'_> {
                             })?;
                         }
                         let tl = t0.elapsed();
+                        // A prompt chunk times the GPU to the end of its copies and GEMMs: the loop above only queues
+                        // them (the copies are DMA from registered pages), so it returns long before they finish.
+                        let tl = if pf_cpu && job.is_some() { g.beside_join()?; g.sync()?; t0.elapsed() } else { tl };
                         Ok(job.map(|j| (j.join().expect("CPU expert thread"), tl)))
                     })?;
                     let bal = cpu_out.as_ref().map(|((_, tc), tl)| (*tc, *tl));
-                    if let (Some((cm, _)), Some(((o, _), _))) = (&cpu, cpu_out) {
-                        let mut j = 0;
-                        for &e in cm {
-                            let len = (off[e + 1] - off[e]) * ne;
-                            g.put(&o[j..j + len], &pf.slab, l.ye + off[e] * ne)?;
+                    if let (Some((cm, ..)), Some(((o, _), _))) = (&cpu, cpu_out) {
+                        // Experts whose slots follow each other go up in one copy.
+                        let (mut j, mut i) = (0, 0);
+                        while i < cm.len() {
+                            let mut i1 = i + 1;
+                            while i1 < cm.len() && off[cm[i1]] == off[cm[i1 - 1] + 1] { i1 += 1; }
+                            let len = (off[cm[i1 - 1] + 1] - off[cm[i]]) * ne;
+                            g.put(&o[j..j + len], &pf.slab, l.ye + off[cm[i]] * ne)?;
                             j += len;
+                            i = i1;
                         }
                     }
                     let tj = std::time::Instant::now();
                     g.beside_join()?;
                     let tj = tj.elapsed();
-                    // Balance the CPU against the host's staging loop plus the GPU's wait: move a little of the share
-                    // toward the side that finished first.
-                    if let Some((tc, tl)) = bal {
+                    // Balance: move a little of the share toward the side that finished first. A prompt chunk compares the
+                    // CPU with the GPU's copies and GEMMs (an empty share counts as the CPU first); a batch step with
+                    // the host's staging loop plus the GPU's wait. --fixed-experts holds the prompt share, so two runs
+                    // of one prompt compute the same bits.
+                    if pf_cpu {
+                        if fixed.is_none() && std::env::var_os("STRATA_FIXED_EXPERTS").is_none() {
+                            // A CPU far behind steps back once per multiple of the GPU's time: an expert with many rows
+                            // costs the CPU many times what it costs the link.
+                            let step = match bal { Some((tc, tl)) if tc > tl => -0.02 * (tc.as_secs_f64() / tl.as_secs_f64().max(1e-6)).floor().min(10.0), _ => 0.02 };
+                            self.cpu_frac_pf[il] = (self.cpu_frac_pf[il] + step).clamp(0.0, 1.0);
+                        }
+                    } else if let Some((tc, tl)) = bal {
                         self.cpu_frac = (self.cpu_frac + if tc > tl + tj { -0.02 } else { 0.02 }).clamp(0.0, 1.0);
                     }
                     // The shared down runs last, so the routed gate and up above reuse the int8 h of the shared up.
@@ -1012,6 +1212,8 @@ impl GpuModel<'_> {
         anyhow::ensure!(!self.bt.as_ref().is_some_and(|b| b.dense) || !self.m.cfg.hadamard.as_ref().is_some_and(|r| r.dense), "step_batch: dense Hadamard needs recurrent layers");
         let pos: Vec<usize> = rows.iter().enumerate().map(|(r, &(s, ..))| *self.slot_pos(s) + rows[..r].iter().filter(|x| x.0 == s).count()).collect();
         let heads: Vec<usize> = (0..t).filter(|&r| all || rows[r].2).collect();
+        // The batched forwards address K/V by position: a slot with a sliding window steps alone (`slot_shifted`).
+        anyhow::ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_batch: a slot with a sliding K/V window");
         for (&(s, ..), &p) in rows.iter().zip(&pos) { self.kv_need(s, p + 1)?; }
         // Recurrent layers or experts: the layers of `prefill_chunk` in rows mode (`Batch::dense` is the forward below).
         if self.bt.as_ref().is_some_and(|b| !b.dense) {
@@ -1106,5 +1308,32 @@ impl GpuModel<'_> {
             q = p.next.as_deref_mut();
         }
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::take_cpu_share;
+
+    /// Every used expert is handled exactly once: resident, staged or on the CPU. The CPU takes the missed experts
+    /// with the fewest pairs, and the staged list stays sorted by id.
+    #[test]
+    fn cpu_share_splits_missed_experts_without_overlap_or_loss() {
+        let ne = 64;
+        let pairs: Vec<usize> = (0..ne).map(|e| (e * 37 + 11) % 9).collect();  // 0 = unused
+        let resident: Vec<bool> = (0..ne).map(|e| e % 5 == 0).collect();
+        let used: Vec<usize> = (0..ne).filter(|&e| pairs[e] > 0).collect();
+        let missed0: Vec<usize> = used.iter().copied().filter(|&e| !resident[e]).collect();
+        for n in 0..=missed0.len() + 2 {
+            let mut missed = missed0.clone();
+            let cpu = take_cpu_share(&mut missed, n, |e| pairs[e]);
+            assert_eq!(cpu.len(), n.min(missed0.len()));
+            assert!(missed.is_sorted() && cpu.is_sorted());
+            let mut all: Vec<usize> = used.iter().copied().filter(|&e| resident[e]).chain(missed.iter().copied()).chain(cpu.iter().copied()).collect();
+            all.sort_unstable();
+            assert_eq!(all, used, "n {n}: an expert is handled twice or not at all");
+            let key = |e: usize| (pairs[e], e);
+            assert!(cpu.iter().all(|&a| missed.iter().all(|&b| key(a) < key(b))), "n {n}: the CPU did not get the lightest experts");
+        }
     }
 }

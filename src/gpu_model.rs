@@ -11,6 +11,15 @@ pub const STEP_ROWS: usize = 4;
 const KV_START: usize = 512;
 /// The start when the slots do not all fit at `KV_START`.
 const KV_MIN: usize = 256;
+/// Growth attempts at smaller sizes after a slot's K/V found no VRAM for the size it wanted (`GpuModel::kv_reserve`):
+/// each halves the step from the cap it has. A prompt reserves its whole length at once, so without these a failure
+/// at the reserve leaves the slot at `KV_START`, too small for a window.
+const KV_LADDER: usize = 4;
+/// A sliding K/V window drops rows in multiples of this, so a row has the alignment of its position to every period
+/// the kernels index by: the QSA ring (32) and PLE ring (16), and the QSA mask words of 128 positions, which the
+/// prefill attention reads per 32-key group (with 16-key tiles, HIP at head_dim 256, a tile at an odd 16 reads the
+/// bits of the next 4 blocks; a drop of 32 moved where that lands and changed the output).
+const KV_DROP_STEP: usize = 128;
 use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, Backend, Buf, GpuTensor};
 use crate::expert_cache::ExpertCache;
 use crate::model::Model;
@@ -36,6 +45,27 @@ fn gq_min(pos: usize, nt: usize) -> i32 {
     if pos + nt < m { i32::MAX } else if pos + 1 >= m { 0 } else { ATT_GQA_MIN }
 }
 
+/// A growth of a slot's K/V that found no VRAM and left the slot as it was (`GpuModel::kv_resize`): the caller may
+/// keep a sliding window of the rows the slot has instead (`GpuModel::kv_reserve`).
+#[derive(Debug)]
+struct KvNoRoom(String);
+impl std::fmt::Display for KvNoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for KvNoRoom {}
+
+/// The error of a K/V growth whose expert-cache `release` freed `freed` bytes and then failed a table sync.
+fn kv_sync_failed(new: usize, freed: usize, e: &anyhow::Error) -> String {
+    format!("growing a slot's KV cache to {new} positions released {freed} bytes of expert slots, then a table \
+             sync failed: the expert cache is unusable until the server restarts: {e:#}")
+}
+
+/// Tests: a growth of a slot's K/V past this many positions finds no VRAM (`GpuModel::kv_resize`).
+#[cfg(test)]
+static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// The narrower of two attention windows (0: none).
+fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else { a.min(b) } }
 
 mod prefill;
 
@@ -82,8 +112,8 @@ enum Mixer {
 struct Qsa { kp: GpuTensor, qp: GpuTensor, kn: GpuTensor, qn: GpuTensor, pool: Buf, ring: u64 }
 
 /// QSA scratch shared by the layers: raw indexer keys of each layer's last 32 positions (`QSA_RING` floats a layer)
-/// and their copy at `save_state`, block scores (rows of `nbs`), decode cell lists (rows of `sst`), prefill masks
-/// (rows of `mw` words).
+/// and their copy at `save_state`, block scores (rows of `nbs`), cell lists (rows of `sst`: decode rows 0 .. `TMAX`,
+/// prefill rows 0 .. the chunk under `STRATA_QSA_GATHER`), prefill masks (rows of `mw` words).
 struct QsaBufs { ring: Buf, saved: Buf, score: Buf, sel: Buf, mask: Buf, top: usize, nbs: usize, sst: usize, mw: usize }
 
 /// Positions a QSA pool block covers, the indexer head size and heads (the kernels' QSA_D and QSA_H).
@@ -93,6 +123,12 @@ const QSA_H: usize = 4;
 const QSA_RING: usize = 32 * QSA_D;
 /// Query rows per `qsa_select` launch in prefill (score rows).
 const QSA_ROWS: usize = 64;
+/// Prompt length from which prefill attends the QSA rows with the gather kernel (`attn_prefill_gather`) instead of the
+/// tile sweep. The gather costs a fixed ~`idx_top_k` cells a query where the sweep costs depth/64, so it starts paying
+/// around 32K (+13.7% at 32K, +49% at 64K, +85% at 120K on Flash-Next) and costs 4-5% at 8K; 8K is the default anyway
+/// because real serve traffic mixes sizes and only the below-8K request keeps the sweep. `STRATA_QSA_GATHER=N` moves
+/// it and `STRATA_QSA_GATHER=0` turns it off, keeping the same binary as the A/B instrument.
+const QSA_GATHER_MIN: usize = 8 * 1024;
 
 struct Shared { gate_inp: Option<GpuTensor>, gate: GpuTensor, up: GpuTensor, down: GpuTensor }
 
@@ -579,12 +615,20 @@ pub struct GpuModel<'a> {
     kv_cap: Vec<usize>,
     /// Positions a growing slot starts with and shrinks back to (`KV_START` or `KV_MIN`).
     kv0: usize,
+    /// Per slot (empty when the K/V does not grow): the sliding window its attention sees, 0 for none (`kv_reserve`
+    /// opens one when the slot's K/V cannot grow), and the positions the window dropped from the front of its rows.
+    /// Position p of a windowed slot is K/V row p - drop; positions stay absolute everywhere else.
+    kv_win: Vec<usize>,
+    kv_drop: Vec<usize>,
     /// The (slot, position) of each token of the `step_rows` forward being run (empty otherwise).
     rows: Vec<(usize, usize)>,
     /// Tokens `step_rows` ran, for the placement cadence.
     row_tokens: usize,
     /// Share of a batch step's missed experts that the CPU runs; the rest are staged over PCIe (`prefill_chunk`).
     cpu_frac: f64,
+    /// The same share for a prompt chunk, per layer: a chunk gives each expert far more rows than a batch step, and
+    /// how many rows the missed experts get differs between layers more than between chunks.
+    cpu_frac_pf: Vec<f64>,
 }
 
 /// Layer shares of `--split`: one positive number per device, such as `60,40`.
@@ -736,7 +780,8 @@ impl<'a> GpuModel<'a> {
         // when a request needs more (`kv_need`), up to `ctx`, so that short requests do not each hold `ctx` of VRAM.
         // ponytail: an MoE keeps `ctx` a slot, as its expert slots take the VRAM the KV would grow into.
         // A host-RAM KV layer (STRATA_KV_HOST) keeps its `ctx`: growing allocates in VRAM.
-        let grow = ns > 1 && !c.is_moe() && ctx > KV_START && !(0..c.n_layer).any(crate::host_attn::on_host);
+        let grow = (ns > 1 && !c.is_moe() || std::env::var_os("STRATA_KV_GROW_MOE").is_some()) && ctx > KV_START
+            && !(0..c.n_layer).any(crate::host_attn::on_host);
         let mut kv0 = if grow { KV_START } else { ctx };
         // The slots' live state stays in VRAM; more slots than fit would end the load out of memory. A dense model's
         // state may take the VRAM its weights leave (less 512 MB of scratch); an MoE's at most half, so that the other
@@ -1103,13 +1148,18 @@ impl<'a> GpuModel<'a> {
         // Hyper-connection prefill scratch is ~4x larger a token, so a large chunk leaves fewer expert slots: qwen4exp at
         // 943 tokens (warm) prefills 447 tok/s with 1024, 347 with 4096. Long prompts gain (each chunk restages the experts
         // not resident: Flash-Next at 4764 tokens 132 -> 158 tok/s on a 3060), so `calibrate` picks per machine.
-        let pf = if chunk > 0 && m.loras.is_empty() { Some(prefill::Scratch::new(m, &*gpu, chunk.min(ctx))?) } else { None };
+        // The scratch's slab is not allocated here: it is laid out inside the expert cache (see the `lend` below), so
+        // `qsa` and `bt` only need its chunk and are built after the cache too.
+        let pf_chunk = (chunk > 0 && m.loras.is_empty()).then(|| chunk.min(ctx));
         let qsa = if qsa_on {
             let (top, nbs) = (c.idx_top_k / QSA_POOL, ctx / QSA_POOL);
             let (sst, mw) = (1 + c.idx_top_k + QSA_POOL, (nbs + 1).div_ceil(32));
-            let rows = pf.as_ref().map_or(0, |p| p.chunk.next_multiple_of(64));
+            let rows = pf_chunk.map_or(0, |n| n.next_multiple_of(64));
+            // Decode reads cell-list rows 0 .. TMAX; a prefill chunk (STRATA_QSA_GATHER) writes one row a token, so the
+            // buffer covers the larger of the two and decode's addressing is unchanged.
+            let sel_rows = TMAX.max(pf_chunk.unwrap_or(0));
             Some(QsaBufs { saved: gpu.zeros::<f32>(ring.len() / 4)?, ring, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
-                           sel: gpu.zeros::<i32>(TMAX * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
+                           sel: gpu.zeros::<i32>(sel_rows * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
         } else { None };
         // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
         // at its first `save_state`).
@@ -1124,11 +1174,11 @@ impl<'a> GpuModel<'a> {
         let plain = (one || !dense) && (!last || output_norm.is_some() && output.is_some()) && !mtp && c.hc_n == 0 && c.n_embd_ple == 0 && !qsa_on
             && c.hadamard.is_none() && layers.iter().enumerate().all(|(il, l)| l.attn_norm.is_some() && l.post_norm.is_some() && l.mhc.is_none() && l.ple.is_none()
                 && c.rope_layer.get(range.start + il).copied().unwrap_or(true));
-        let bt = match &pf {
-            Some(p) if ns > STEP_ROWS && plain && gpu.kv_rows() => {
+        let bt = match pf_chunk {
+            Some(chunk) if ns > STEP_ROWS && plain && gpu.kv_rows() => {
                 // ponytail: 128 rows a forward, the size of the CUDA argmax scratch; split the argmax to go past it.
-                let cap = ns.min(p.chunk).min(128);
-                let rows = p.chunk;
+                let cap = ns.min(chunk).min(128);
+                let rows = chunk;
                 Some(Batch { dense, cap, rows, step: gpu.zeros::<i32>(2 * rows)?, kvt: gpu.zeros::<u64>(layers.len() * 2 * rows)?, logits: gpu.zeros::<f32>(if last { cap * c.n_vocab } else { 1 })?,
                              amax: gpu.zeros::<i32>(cap)?, attp: gpu.zeros::<f32>(cap * c.n_head * ATT_SPLITS * (c.head_dim + 2))? })
             }
@@ -1157,27 +1207,76 @@ impl<'a> GpuModel<'a> {
             _ => None,
         };
         let (free1, _) = gpu.mem_info()?;
-        // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
-        // hit amdgpu's job timeout and lose the device. A margin above 512 MB only leaves fewer expert slots.
-        let floor = vram_margin.min(512 << 20);
-        ensure!(free1 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
-            margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free1 >> 20, floor >> 20);
-
-        let cache = if c.is_moe() {
-            // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
-            // split test relies on); otherwise use free VRAM minus margin.
-            let budget = match std::env::var("STRATA_EXPERT_MB")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-            {
+        // The layers of the expert cache (the MTP layer too, with a draft head) and the slab of the prefill scratch,
+        // which the cache's pools lend when one has room for it at its tail.
+        let root = range.start..range.end + (mtp && c.eagle3.is_none()) as usize;
+        let slab = pf_chunk.filter(|_| c.is_moe()).map(|n| prefill::Scratch::slab_bytes(m, n));
+        let mb = |b: usize| b as f64 / 1048576.0;
+        // Everything the load allocates after the cache comes out of `free1 - vram_margin` too, so the pools' budget
+        // leaves room for it: the scratch's small buffers always, and its slab unless a pool lends it. A lent slab
+        // sits inside the pools' budget, so the experts get the same bytes either way, as many as when the scratch
+        // was allocated before `free1`; the margin stays free for the check below.
+        let small = pf_chunk.map_or(0, |n| prefill::Scratch::small_bytes(m, n));
+        let avail = free1.saturating_sub(vram_margin).saturating_sub(small);
+        // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
+        // split test relies on); the scratch then keeps its own slab, so the override is what the experts get.
+        let expert_mb = std::env::var("STRATA_EXPERT_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|_| c.is_moe());
+        let lend = slab.filter(|&b| expert_mb.is_none() && ExpertCache::can_lend(m, root.clone(), avail, b));
+        let mut cache = if c.is_moe() {
+            let budget = match expert_mb {
                 Some(mb) => {
                     crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
                     mb << 20
                 }
-                None => free1.saturating_sub(vram_margin),
+                None if lend.is_some() => avail,
+                None => avail.saturating_sub(slab.unwrap_or(0)),
             };
-            Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
+            Some(ExpertCache::new(m, &*gpu, budget, root.clone())?)
         } else { None };
+        // The scratch: a non-owning view of a loan from the cache's pools' tail, or — with no pool large enough, a
+        // non-MoE model or STRATA_EXPERT_MB — its own slab as before.
+        // A failed loan fails the load: it is a device or table-sync error, and the cache's host and device views may
+        // disagree, so carrying on with a private slab would prefill against an expert cache nobody can trust.
+        let lent = match (cache.as_mut(), lend) {
+            (Some(c), Some(b)) => c.lend(&*gpu, b)?,
+            _ => None,
+        };
+        let pf = match lent {
+            Some((addr, len, slots)) => {
+                crate::say!("prefill scratch: lent {} MB of the expert pools ({} slots; the pool refills them when the loan returns)",
+                    mb(len), slots);
+                Some(prefill::Scratch::new_lent(m, &*gpu, pf_chunk.unwrap(), addr, len)?)
+            }
+            None => pf_chunk.map(|n| prefill::Scratch::new(m, &*gpu, n)).transpose()?,
+        };
+        let cache = cache;
+        // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`,
+        // HIP only) lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned
+        // ring, which held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load.
+        // Not when the model exceeds RAM: `weights::cold` drops each staged run's pages there, under the device.
+        if cache.is_some() && std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0") && crate::weights::fits_ram() {
+            let t0 = std::time::Instant::now();
+            let mut bytes = 0usize;
+            'pin: for il in range.clone().filter(|&il| c.is_moe_layer(il)) {
+                for name in crate::expert_cache::MATS {
+                    let Ok(w) = m.w.layer(il, name) else { continue };
+                    match gpu.pin_host(w.data) {
+                        Ok(true) => bytes += w.data.len(),
+                        Ok(false) => break 'pin,
+                        Err(e) => { crate::say!("warning: registering the expert pages failed at layer {il} ({e:#}); the rest stage through the ring"); break 'pin; }
+                    }
+                }
+            }
+            if bytes > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", bytes >> 20, t0.elapsed().as_secs_f64()); }
+        }
+        // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
+        // hit amdgpu's job timeout and lose the device. A margin above 512 MB only leaves fewer expert slots. Checked
+        // after the pools and the scratch: when the slab is lent, its bytes are the cache's and are already counted
+        // in the pool budget, so a load that fits today still fits.
+        let (free2, _) = gpu.mem_info()?;
+        let floor = vram_margin.min(512 << 20);
+        ensure!(free2 >= floor, "the model, KV cache and prefill scratch leave {} MB of VRAM free, under the {} MB \
+            margin: lower --ctx or --parallel, use --kv q8 or a smaller --chunk (--vram-margin 0 skips this check)", free2 >> 20, floor >> 20);
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let worker = if !moe_layers.is_empty() { Some(CpuWorker::new(m, &*gpu, moe_layers)?) } else { None };
         // R3a: prefetch the next layer's experts predicted by the previous token's routing there. Disabled on gfx11xx/iGPU
@@ -1191,10 +1290,12 @@ impl<'a> GpuModel<'a> {
         let mb = |b: usize| b as f64 / 1048576.0;
         crate::say!(
             "plan: weights+state+scratch {:.0} MB (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB), expert slots {:.0} MB, resident experts {}/{}",
-            mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
+            // The scratch is allocated after `free1` now; it is counted here and not in the expert slots, a lent slab
+            // included, so the line reads the same as before the loan.
+            mb(free0.saturating_sub(free1) + pf.as_ref().map_or(0, |p| p.bytes())), mb((gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
             if ns > 1 { format!(" in each of {ns} slots") } else { String::new() },
             if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
-            mb(cache.as_ref().map_or(0, |x| x.slot_bytes_total())),
+            mb(cache.as_ref().map_or(0, |x| x.slot_bytes_total()) - pf.as_ref().map_or(0, |p| p.bytes() - p.own_bytes())),
             cache.as_ref().map_or(0, |x| x.resident_count()), cache.as_ref().map_or(0, |x| x.total_experts()),
         );
         // R3: expert bytes per token and the per-layer working set, against the 6 MB L2 of the V100, so the prefetch
@@ -1213,7 +1314,8 @@ impl<'a> GpuModel<'a> {
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
-                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, kv_stage })
+                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
+                      kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] }, rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_frac_pf: vec![prefill::PF_CPU_FRAC; m.cfg.n_layer], kv_stage })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -1241,6 +1343,11 @@ impl<'a> GpuModel<'a> {
         }
         self.ext_draft_pend.clear();
         if let Some(ng) = self.ngram.as_mut() { ng.reset(); }
+        // A window ends with its sequence: rows are positions again. The forwards recorded under it go.
+        if self.windowed(self.cur) {
+            (self.kv_win[self.cur], self.kv_drop[self.cur]) = (0, 0);
+            self.gpu.graph_clear()?;
+        }
         // A slot whose KV grew gives the VRAM back (its new caches are zeroed).
         let shrink = self.kv_cap.get(self.cur).is_some_and(|&n| n > self.kv0);
         if shrink { self.kv_resize(self.cur, self.kv0, false)?; }
@@ -1376,6 +1483,7 @@ impl<'a> GpuModel<'a> {
     fn step_embed(&mut self, x: &[f32], pos: [i32; 4], id: u32) -> anyhow::Result<Vec<f32>> {
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         self.kv_need(self.cur, self.pos + 1)?;
+        ensure!(!self.windowed(self.cur), "an image token into a sliding K/V window");
         let seq = self.begin_seq();
         self.gpu.put(&x.repeat(self.m.cfg.hc_n.max(1)), &self.x, 0)?;
         if self.ple_ring.is_some() {
@@ -1416,9 +1524,11 @@ impl<'a> GpuModel<'a> {
         self.cur = s;
     }
 
-    /// Whether slot `s` holds an image prompt (its RoPE positions are offset from its KV rows): `step_rows` and
-    /// `step_batch` do not take it.
-    pub fn slot_shifted(&self, s: usize) -> bool { if s == self.cur { self.rope_offset != 0 } else { self.seqs[s].rope != 0 } }
+    /// Whether slot `s` holds an image prompt (its RoPE positions are offset from its KV rows) or a sliding K/V window
+    /// (its rows are offset from its positions): `step_rows` and `step_batch` do not take it.
+    pub fn slot_shifted(&self, s: usize) -> bool {
+        (if s == self.cur { self.rope_offset != 0 } else { self.seqs[s].rope != 0 }) || self.windowed(s)
+    }
 
     /// The tokens behind slot `s`'s saved state and their owner (see `prefill_cached`).
     pub fn slot_saved(&self, s: usize) -> (&[u32], u64) {
@@ -1445,38 +1555,183 @@ impl<'a> GpuModel<'a> {
 
     /// Make slot `s`'s attention KV hold `upto` positions, when the slots' KV grows on demand: it doubles, to at least
     /// `upto` and at most `ctx`, keeping its rows. Past `ctx` it leaves the "context full" error to the caller.
+    /// Under a window (`kv_reserve`) the rows are positions past its drop.
     fn kv_need(&mut self, s: usize, upto: usize) -> anyhow::Result<()> {
         if let Some(n) = self.next.as_mut() { n.kv_need(s, upto)?; }
         let Some(&cap) = self.kv_cap.get(s) else { return Ok(()) };
-        if upto <= cap || upto > self.ctx { return Ok(()) }
-        self.kv_resize(s, upto.max(2 * cap).next_multiple_of(self.kv0).min(self.ctx), true)
+        if upto > self.ctx { return Ok(()) }
+        // A windowed slot asked for a shorter prompt (`prefill_slots` before `cache_begin` resets it) needs no rows.
+        let rows = upto.saturating_sub(self.kv_drop[s]);
+        if rows <= cap { return Ok(()) }
+        self.kv_resize(s, rows.max(2 * cap).next_multiple_of(self.kv0).min(self.ctx), true)
+    }
+
+    /// Whether slot `s` keeps a sliding K/V window (`kv_reserve`).
+    fn windowed(&self, s: usize) -> bool { self.kv_win.get(s).is_some_and(|&w| w > 0) }
+
+    /// The current slot's sliding window (0: none) and the positions it dropped.
+    fn kv_window(&self) -> (usize, usize) {
+        (self.kv_win.get(self.cur).copied().unwrap_or(0), self.kv_drop.get(self.cur).copied().unwrap_or(0))
+    }
+
+    /// The current slot's K/V row of position `pos`.
+    fn kv_row(&self, pos: usize) -> usize { pos - self.kv_drop.get(self.cur).copied().unwrap_or(0) }
+
+    /// How many positions a window trails its cache's cap: the most one forward writes (a prefill chunk or a verify)
+    /// plus the `KV_DROP_STEP` its rows are dropped in steps of, so the window of a forward's first query and all its
+    /// tokens fit.
+    fn kv_slack(&self) -> usize {
+        (self.pf.as_ref().map_or(0, |p| p.chunk).max(self.tmax()) + KV_DROP_STEP).next_multiple_of(KV_DROP_STEP)
+    }
+
+    /// `kv_need` for the current slot's positions up to `upto` (a forward's, or a whole prompt's), falling back to a
+    /// sliding window when the card has no VRAM for the growth: the slot grows as far as it can (`KV_LADDER` smaller
+    /// sizes), keeps its rows, and its attention from then on sees the last `cap - kv_slack()` positions; `kv_room`
+    /// drops the rows before that as the sequence passes them. The window stays until `reset`. Only a one-part model
+    /// windows, and only when the failed growth left every layer as it was; any other failure stays an error.
+    fn kv_reserve(&mut self, upto: usize) -> anyhow::Result<()> {
+        let s = self.cur;
+        if self.windowed(s) { return Ok(()) }
+        let e = match self.kv_need(s, upto) { Ok(()) => return Ok(()), Err(e) => e };
+        if !e.is::<KvNoRoom>() || self.next.is_some() { return Err(e) }
+        let mut size = (upto - self.kv_drop[s]).max(2 * self.kv_cap[s]).next_multiple_of(self.kv0).min(self.ctx);
+        for _ in 0..KV_LADDER {
+            let cap = self.kv_cap[s];
+            size = (cap + (size - cap) / 2).next_multiple_of(self.kv0);
+            if size <= cap { break }
+            match self.kv_resize(s, size, true) {
+                Ok(()) => break,
+                Err(e) if e.is::<KvNoRoom>() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let (cap, slack) = (self.kv_cap[s], self.kv_slack());
+        ensure!(cap >= 2 * slack, "{e:#}; {cap} positions are too few for a sliding window of the rest");
+        self.kv_win[s] = cap - slack;
+        crate::say!("KV window: slot {s} keeps the last {} positions in {cap} rows from position {} on; older ones are dropped ({e:#})",
+                    cap - slack, self.pos);
+        self.gpu.graph_clear()
+    }
+
+    /// Make room in the current slot's K/V for a forward that writes its next `nt` positions: grow it (`kv_reserve`),
+    /// or under a window drop the rows before the window of the forward's first query, in steps of `KV_DROP_STEP`.
+    /// Errors rather than let a forward write past the cache.
+    fn kv_room(&mut self, nt: usize) -> anyhow::Result<()> {
+        let (s, upto) = (self.cur, self.pos + nt);
+        ensure!(self.kv_cap.is_empty() || upto <= self.ctx, "context full ({} tokens; raise --ctx)", self.ctx);
+        self.kv_reserve(upto)?;
+        let Some(&cap) = self.kv_cap.get(s) else { return Ok(()) };
+        let (w, drop) = (self.kv_win[s], self.kv_drop[s]);
+        if upto - drop <= cap { return Ok(()) }
+        let to = (self.pos + 1).saturating_sub(w) / KV_DROP_STEP * KV_DROP_STEP;
+        ensure!(w > 0 && to > drop && upto - to <= cap, "no K/V rows for positions {} .. {upto} (cap {cap}, window {w}, drop {drop})", self.pos);
+        self.kv_shift(s, to - drop, self.pos - drop)?;
+        self.kv_drop[s] = to;
+        self.gpu.graph_clear()
+    }
+
+    /// Move the first `used` rows of slot `s`'s attention K/V (and the QSA pooled keys) `d` rows down, dropping the
+    /// first `d`. The copies go in pieces of `d` rows from the front, so none overlaps the rows it reads.
+    fn kv_shift(&self, s: usize, d: usize, used: usize) -> anyhow::Result<()> {
+        let (g, cap) = (&*self.gpu, self.kv_cap[s]);
+        // `b`'s first `n` units of `w` bytes, `d` units down.
+        let mv = |b: &Buf, w: usize, d: usize, n: usize| -> anyhow::Result<()> {
+            for i in (d..n).step_by(d) { g.dtod(b, i * w, b, (i - d) * w, d.min(n - i) * w)?; }
+            Ok(())
+        };
+        for l in &self.layers {
+            let Mixer::Attn { kc, vc, qsa, .. } = &l.mixer else { continue };
+            for b in [&kc[s], &vc[s]] { mv(b, b.len() / cap, d, used)?; }
+            // A pooled key per block of `QSA_POOL` rows; `d` is a multiple of it.
+            if let Some(a) = qsa { mv(&a.pool, 4 * QSA_D, d / QSA_POOL, used.div_ceil(QSA_POOL))?; }
+        }
+        Ok(())
     }
 
     /// Give slot `s` attention KV caches of `new` positions (zeroed; `keep`: with the old caches' rows), the MTP
     /// head's too: it is allocated at the same start size (#150). Either all of them change or, out of VRAM, none.
     /// The recorded graphs, which hold the old caches' addresses, go.
+    ///
+    /// Each buffer goes one at a time: its rows to host RAM, the old buffer freed, the new one allocated and filled
+    /// back. Only one K/V buffer of a layer is ever live, so a growth needs its net rows and not a second copy of
+    /// every row (the same as Inkling's grow, `inkling2::forward::device`). A failed allocation releases expert
+    /// slots for the shortfall and retries once; only a second failure restores the buffers already grown from their
+    /// host copies and errors, so the slot ends where it started.
     fn kv_resize(&mut self, s: usize, new: usize, keep: bool) -> anyhow::Result<()> {
+        #[cfg(test)]
+        if keep && new > KV_FAIL_ABOVE.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(KvNoRoom(format!("no VRAM to grow a slot's KV cache to {new} positions (test)")).into());
+        }
         let (g, cap) = (&*self.gpu, self.kv_cap[s]);
-        let mut fresh = vec![];
-        for l in self.layers.iter().chain(self.mtp.as_ref().map(|h| &h.layer)) {
-            if let Mixer::Attn { kc, vc, .. } = &l.mixer {
-                for b in [&kc[s], &vc[s]] {
-                    fresh.push(g.alloc(b.len() / cap * new).map_err(|e| anyhow::anyhow!(
-                        "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}"))?);
-                }
-            }
-        }
         g.sync()?;
-        let mut fresh = fresh.into_iter();
-        for l in self.layers.iter_mut().chain(self.mtp.as_mut().map(|h| &mut h.layer)) {
-            if let Mixer::Attn { kc, vc, .. } = &mut l.mixer {
-                for b in [&mut kc[s], &mut vc[s]] {
-                    let nb = fresh.next().unwrap();
-                    if keep { g.dtod(b, 0, &nb, 0, b.len().min(nb.len()))?; }
-                    *b = nb;
+        // The buffers replaced so far, for the restore: (layer, v, old rows, old length). Layer `n_layer` is the MTP
+        // head's, when it has one.
+        let mut grown: Vec<(usize, bool, Vec<u8>, usize)> = Vec::new();
+        let n_head = self.mtp.is_some() as usize;
+        for il in 0..self.layers.len() + n_head {
+            let head = il >= self.layers.len();
+            let attn = { let l = if head { &self.mtp.as_ref().unwrap().layer } else { &self.layers[il] };
+                         matches!(l.mixer, Mixer::Attn { .. }) };
+            if !attn { continue; }
+            for v in [false, true] {
+                let l = if head { &self.mtp.as_ref().unwrap().layer } else { &self.layers[il] };
+                let old_len = { let Mixer::Attn { kc, vc, .. } = &l.mixer else { unreachable!() }; if v { vc[s].len() } else { kc[s].len() } };
+                // The rows go to host RAM first and the old buffer is freed before the new one is allocated: at the
+                // moment this runs the card is too full for the old and the new cache of a layer to coexist.
+                let mut rows = Vec::new();
+                if keep {
+                    rows.resize(old_len, 0);
+                    let Mixer::Attn { kc, vc, .. } = &l.mixer else { unreachable!() };
+                    g.dtoh(if v { &vc[s] } else { &kc[s] }, 0, &mut rows)?;
+                }
+                let len = old_len / cap * new;
+                let l = if head { &mut self.mtp.as_mut().unwrap().layer } else { &mut self.layers[il] };
+                let old = { let Mixer::Attn { kc, vc, .. } = &mut l.mixer else { unreachable!() };
+                            std::mem::replace(if v { &mut vc[s] } else { &mut kc[s] }, Buf::new(0, 0, ())) };
+                // The driver frees a buffer asynchronously: wait for it before the new one asks for the room.
+                drop(old);
+                g.sync()?;
+                grown.push((il, v, rows, old_len));
+                let mut attempt = g.alloc(len);
+                if attempt.is_err() {
+                    // The margin did not cover this growth: the expert slots are the only VRAM that can go without
+                    // losing a model's state, so release what is missing and try once more.
+                    // The driver also refuses an allocation of exactly the free bytes (`mem_info` is a min of the
+                    // runtime's and the kernel's count, and the allocator needs room of its own), so leave headroom.
+                    let short = g.mem_info().map_or(len, |(free, _)| len.saturating_sub(free) + (64 << 20));
+                    if let Some(c) = self.cache.as_mut() {
+                        // A table sync that fails leaves the cache's host and device views disagreeing: no retry
+                        // against that cache is sound, so the growth fails. The slots it released are gone and the
+                        // cache is left smaller (and possibly with stale tables), so the error says so rather than
+                        // reporting a VRAM shortage that lowering --ctx would not fix.
+                        let (freed, r) = c.release(g, short);
+                        if let Err(e) = r {
+                            return Err(self.kv_restore_impl(s, &grown, kv_sync_failed(new, freed, &e)));
+                        }
+                    }
+                    attempt = g.alloc(len);
+                }
+                match attempt {
+                    Ok(nb) => {
+                        let l = if head { &mut self.mtp.as_mut().unwrap().layer } else { &mut self.layers[il] };
+                        let Mixer::Attn { kc, vc, .. } = &mut l.mixer else { unreachable!() };
+                        *(if v { &mut vc[s] } else { &mut kc[s] }) = nb;
+                        // A copy that fails is restored below like a failed alloc: the slot keeps the cap it had.
+                        let nb = (if v { &vc[s] } else { &kc[s] }).clone();
+                        let rows = &grown.last().unwrap().2;
+                        if let Err(e) = g.htod(&rows[..rows.len().min(nb.len())], &nb, 0) {
+                            let msg = format!("no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}");
+                            return Err(self.kv_restore_impl(s, &grown, msg));
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}");
+                        return Err(self.kv_restore_impl(s, &grown, msg));
+                    }
                 }
             }
         }
+
         self.kv_cap[s] = new;
         g.sync()?;
         g.graph_clear()
@@ -1485,6 +1740,30 @@ impl<'a> GpuModel<'a> {
     /// Positions the current slot's attention KV holds.
     fn kv_rows(&self) -> usize { self.kv_cap.get(self.cur).copied().unwrap_or(self.ctx) }
 
+    /// The restore of a failed [`GpuModel::kv_resize`]: every buffer it replaced (and the one it was replacing) gets
+    /// its old-cap rows back, so the slot ends where it started, and the error is a [`KvNoRoom`]. A buffer that
+    /// cannot be restored costs its rows, which the error names; then no window may keep them (a plain error).
+    fn kv_restore_impl(&mut self, s: usize, grown: &[(usize, bool, Vec<u8>, usize)], mut msg: String) -> anyhow::Error {
+        let g = &*self.gpu;
+        let mut intact = true;
+        for (il, v, rows, old_len) in grown {
+            let Mixer::Attn { kc, vc, .. } = &mut self.layers[*il].mixer else { unreachable!() };
+            let b = if *v { &mut vc[s] } else { &mut kc[s] };
+            // The grown buffer goes first: the card that refused the growth may not hold it and the old one at once.
+            drop(std::mem::replace(b, Buf::new(0, 0, ())));
+            let _ = g.sync();
+            // A shrink stages no rows (their content is not wanted); the new buffer is zeroed, like the one it
+            // replaced's rows were about to be by the caller. A failed alloc of that size is what `msg` reports.
+            let put = |old: Buf| if rows.is_empty() { Ok(old) } else { g.htod(rows, &old, 0).map(|_| old) };
+            match g.alloc(*old_len).and_then(&put) {
+                Ok(old) => *b = old,
+                Err(e) => { intact = false; msg = format!("{msg}; the K/V rows of layer {il} are lost: {e:#}") }
+            }
+        }
+        let _ = g.graph_clear();
+        if intact { KvNoRoom(msg).into() } else { anyhow::anyhow!(msg) }
+    }
+
     /// One decode step for each of up to `STEP_ROWS` distinct slots in one forward (each weight read once): `rows` holds
     /// (slot, token, whether to return its logits). Returns per row the greedy next token (argmax, first on ties) and
     /// the logits if asked (else empty: greedy rows copy back only the token). Each forward is graphed by its slots
@@ -1492,6 +1771,7 @@ impl<'a> GpuModel<'a> {
     pub fn step_rows(&mut self, rows: &[(usize, u32, bool)]) -> anyhow::Result<Vec<(u32, Vec<f32>)>> {
         let (nt, nvoc) = (rows.len(), self.m.cfg.n_vocab);
         ensure!((1..=STEP_ROWS).contains(&nt) && self.mtp.is_none(), "step_rows: {nt} rows");
+        ensure!(rows.iter().all(|r| !self.windowed(r.0)), "step_rows: a slot with a sliding K/V window");
         let pos: Vec<usize> = rows.iter().map(|&(s, ..)| *self.slot_pos(s)).collect();
         if pos.iter().any(|&p| p >= self.ctx) { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
         for (&(s, ..), &p) in rows.iter().zip(&pos) { self.kv_need(s, p + 1)?; }
@@ -1605,13 +1885,13 @@ impl<'a> GpuModel<'a> {
     /// Run one token; returns logits over the vocabulary.
     pub fn step(&mut self, token: u32) -> anyhow::Result<Vec<f32>> {
         if self.pos >= self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
-        self.kv_need(self.cur, self.pos + 1)?;
+        self.kv_room(1)?;
         self.dflash_commit_ctx()?;
         let prof = std::env::var_os("STRATA_VK_PROF").is_some();
         let t0 = prof.then(std::time::Instant::now);
         let seq = self.begin_seq();
         self.put_embed(&[token])?;
-        self.gpu.put(&[self.pos as i32, seq as i32], &self.step_buf, 0)?;
+        self.gpu.put(&[self.kv_row(self.pos) as i32, seq as i32], &self.step_buf, 0)?;
         self.gpu.put(&[self.pos as i32 + self.rope_offset, seq as i32], &self.rope_buf, 0)?;
         let t1 = prof.then(std::time::Instant::now);
         self.pass(1)?;
@@ -1648,13 +1928,15 @@ impl<'a> GpuModel<'a> {
 
     /// `verify` for greedy speculation: `keep` gets the argmax of every row; returns its row n and that row's argmax.
     fn verify_greedy(&mut self, tokens: &[u32], keep: impl FnOnce(&[u32]) -> usize) -> anyhow::Result<(usize, u32)> {
+        // A growing K/V grows here too (a long greedy decode passes the cap the prompt reserved).
+        self.kv_room(tokens.len())?;
         self.dflash_commit_ctx()?;
         let (nt, nvoc) = (tokens.len(), self.m.cfg.n_vocab);
         let prof = std::env::var_os("STRATA_VK_PROF").is_some();
         let t0 = prof.then(std::time::Instant::now);
         let seq = self.begin_seq();
         self.put_embed(tokens)?;
-        let steps: Vec<i32> = (0..nt).flat_map(|t| [(self.pos + t) as i32, seq as i32]).collect();
+        let steps: Vec<i32> = (0..nt).flat_map(|t| [self.kv_row(self.pos + t) as i32, seq as i32]).collect();
         let rope: Vec<i32> = (0..nt).flat_map(|t| [(self.pos + t) as i32 + self.rope_offset, seq as i32]).collect();
         self.gpu.put(&steps, &self.step_buf, 0)?;
         self.gpu.put(&rope, &self.rope_buf, 0)?;
@@ -1685,11 +1967,11 @@ impl<'a> GpuModel<'a> {
         let nt = tokens.len();
         if !(1..=self.tmax()).contains(&nt) { bail!("verify: {nt} tokens (1 to {})", self.tmax()); }
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
-        self.kv_need(self.cur, self.pos + nt)?;
+        self.kv_room(nt)?;
         self.dflash_commit_ctx()?;
         let seq = self.begin_seq();
         self.put_embed(tokens)?;
-        let steps: Vec<i32> = (0..nt).flat_map(|t| [(self.pos + t) as i32, seq as i32]).collect();
+        let steps: Vec<i32> = (0..nt).flat_map(|t| [self.kv_row(self.pos + t) as i32, seq as i32]).collect();
         let rope: Vec<i32> = (0..nt).flat_map(|t| [(self.pos + t) as i32 + self.rope_offset, seq as i32]).collect();
         self.gpu.put(&steps, &self.step_buf, 0)?;
         self.gpu.put(&rope, &self.rope_buf, 0)?;
@@ -1762,7 +2044,8 @@ impl<'a> GpuModel<'a> {
     /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cache_ram`.
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
-        if n == 0 { return Ok(None) }
+        // A window's rows are not the positions of its ids.
+        if n == 0 || self.windowed(self.cur) { return Ok(None) }
         let mut size = 0;
         let mut p = Some(self);
         while let Some(q) = p {
@@ -2198,7 +2481,7 @@ impl<'a> GpuModel<'a> {
         let gq = gq_min(self.pos, nt);
         if self.m.loras.is_empty() {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
-            let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 };
+            let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 } | (self.windowed(self.cur) as u64) << 2;
             self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48, &mut || self.forward(nt, gq, None))
         } else { self.forward(nt, gq, None) }
     }
@@ -2206,6 +2489,10 @@ impl<'a> GpuModel<'a> {
     /// Enqueue (or record into a graph) the forward of `nt` tokens; per-token values come from `step_buf`. `from`:
     /// resume at that layer's MoE combine (see `finish`).
     fn forward(&self, nt: usize, gq: i32, from: Option<usize>) -> anyhow::Result<()> {
+        // A failed `release` can leave a pool's device table naming slots that hold other experts: a forward would
+        // read the wrong weights with no error, so refuse rather than return wrong logits.
+        ensure!(!self.cache.as_ref().is_some_and(|c| c.unusable()),
+                "the expert cache is unusable after a failed table sync (a KV growth released slots and could not sync); restart the server");
         // A resume keeps the marks of layers that already ran; a fresh forward starts clean.
         if from.is_none() { self.lora_applied.borrow_mut().clear(); }
         let c = &self.m.cfg;
@@ -3381,7 +3668,10 @@ impl<'a> GpuModel<'a> {
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
         let kv = nkv * hd;
         let sink_addr = match &l.mixer { Mixer::Attn { sink: Some(s), .. } => s.ptr, _ => 0 };
-        let win = c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0);
+        // A slot with a sliding K/V window (`kv_reserve`) attends its last `kw` positions, rows past its drop `kd`.
+        // The draft head's layer (`il` = n_layer) keeps its own cache of `ctx` and positions as rows.
+        let (kw, kd) = if il < c.n_layer && self.rows.is_empty() { self.kv_window() } else { (0, 0) };
+        let win = win_min(c.swa.get(il).copied().unwrap_or(false).then_some(c.n_swa).unwrap_or(0), kw);
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
         let vg = self.verify_gemm(nt) && l.hc.is_none() && l.mhc.is_none() && dense.is_none();
         let mixer_gemm = vg && ne % 64 == 0 && !matches!(&l.mixer, Mixer::Attn { qsa: Some(_), .. });
@@ -3531,7 +3821,8 @@ impl<'a> GpuModel<'a> {
                         }
                         mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
                     } else {
-                    if use_rope && self.rope_offset == 0 && !self.mrope {
+                    // The fused kernel turns by `step`, a row under a window: there RoPE takes the positions in `rope`.
+                    if use_rope && self.rope_offset == 0 && !self.mrope && kw == 0 {
                         g.batch(&mut || g.rms_norm_rope_qk(p("qg"), qs, qn.ptr, p("q"), nt * nh, nh, p("kraw"), kn.ptr, p("k"), nt * nkv, nkv,
                                                            hd, eps, c.n_rot, step, c.rope_base, p("v"), kc[self.cur].addr(), vc[self.cur].addr()))?;
                     } else {
@@ -3558,14 +3849,14 @@ impl<'a> GpuModel<'a> {
                     let (sel, sst) = match (qsa, &self.qsa) {
                         (Some(a), Some(b)) => {
                             mv2(&a.qp, &a.kp, "iq", "ik")?;
-                            g.qsa_pool(p("ik"), a.ring, a.pool.addr(), a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps)?;
+                            g.qsa_pool(p("ik"), a.ring, a.pool.addr(), a.kn.ptr, step, nt, c.n_rot, c.rope_base, eps, kd)?;
                             g.rms_norm(p("iq"), QSA_D, a.qn.ptr, p("iqn"), QSA_D, QSA_D, nt * QSA_H, eps)?;
                             // An image row's query turns by its M-RoPE positions, as in attention.
                             match (self.mrope, c.mrope_sections) {
                                 (true, Some(sec)) => g.rope_mrope(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, self.mrope_buf.addr(), c.rope_base, sec)?,
                                 _ => g.rope_neox(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, if self.mrope { self.mrope_buf.addr() } else { rope }, c.rope_base)?,
                             }
-                            g.qsa_select(p("iqn"), a.pool.addr(), b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0)?;
+                            g.qsa_select(p("iqn"), a.pool.addr(), b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0, win)?;
                             (b.sel.addr(), b.sst)
                         }
                         _ => (0, 0),
@@ -3916,7 +4207,16 @@ impl<'a> GpuModel<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuModel, split_ends, split_shares, tally};
+    use super::{GpuModel, kv_sync_failed, split_ends, split_shares, tally};
+
+    /// The growth's sync-failure error carries its numbers and the cause, and no source indentation.
+    #[test]
+    fn kv_sync_failed_names_the_sizes_and_the_cause() {
+        let m = kv_sync_failed(8192, 4096, &anyhow::anyhow!("htod failed"));
+        assert!(m.contains("to 8192 positions released 4096 bytes"), "{m}");
+        assert!(m.ends_with("until the server restarts: htod failed"), "{m}");
+        assert!(!m.contains('{') && !m.contains("  "), "{m}");
+    }
 
     /// Layer counts given as shares come back as the same counts: a calibrated split loads as it was measured.
     #[test]
@@ -3955,6 +4255,195 @@ mod tests {
     #[test]
     fn no_cache_has_no_fast_path_bytes() {
         fn _uses(g: &GpuModel) -> (bool, usize) { (g.expert_fast_path(), g.expert_bytes_per_token()) }
+    }
+
+    /// Run `f` on the model at `STRATA_MODEL` (skipped without it or a HIP device), one slot of 2048 positions whose
+    /// attention K/V starts at `KV_START` and grows (`STRATA_KV_GROW_MOE`, so an MoE grows too). Expert placement and
+    /// the prefill's CPU share are fixed, so two runs of one prompt compute the same bits.
+    fn with_growing_slot(name: &str, f: impl FnOnce(&mut GpuModel<'_>)) { with_growing_slot_ctx(name, 2048, f) }
+
+    /// `with_growing_slot` with a context of `ctx` positions.
+    fn with_growing_slot_ctx(name: &str, ctx: usize, f: impl FnOnce(&mut GpuModel<'_>)) {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = std::env::var_os("STRATA_MODEL") else { return eprintln!("{name}: STRATA_MODEL unset, skipping") };
+        let Ok(g) = crate::gguf::Gguf::open(p.as_ref()) else { return eprintln!("{name}: {} is not a readable GGUF, skipping", std::path::Path::new(&p).display()) };
+        let Ok(gpu) = crate::hip::Gpu::new(0) else { return eprintln!("{name}: no HIP device, skipping") };
+        let m = crate::model::Model::load(&g).unwrap();
+        // SAFETY: LOCK serializes the tests that set these; no other library test reads them.
+        unsafe {
+            std::env::set_var("STRATA_KV_GROW_MOE", "1");
+            std::env::set_var("STRATA_FIXED_EXPERTS", "1");
+            std::env::set_var("STRATA_CPU_FRAC", "0.5");
+        }
+        let gm = GpuModel::load(&m, Box::new(gpu), ctx, 256, 3000 << 20, 0);
+        unsafe { std::env::remove_var("STRATA_KV_GROW_MOE"); std::env::remove_var("STRATA_FIXED_EXPERTS") }
+        let mut gm = gm.unwrap();
+        gm.adapt_every = 0;
+        assert_eq!((gm.kv_cap.as_slice(), gm.kv0), (&[super::KV_START][..], super::KV_START), "{name}: the slot's K/V does not grow");
+        f(&mut gm);
+        unsafe { std::env::remove_var("STRATA_CPU_FRAC") }
+    }
+
+    /// The current slot's attention K and V caches, read back.
+    fn attn_kv(gm: &GpuModel) -> Vec<Vec<u8>> {
+        gm.layers.iter().filter_map(|l| match &l.mixer { super::Mixer::Attn { kc, vc, .. } => Some([&kc[gm.cur], &vc[gm.cur]]), _ => None })
+            .flatten().map(|b| gm.gpu.get::<u8>(b, 0, b.len()).unwrap()).collect()
+    }
+
+    /// `n` token ids from `seed`, past the control tokens.
+    fn prompt(n: usize, seed: u32) -> Vec<u32> { (0..n as u32).map(|i| 100 + (i * 7919 + seed) % 20000).collect() }
+
+    /// The token after `first` and the `n - 1` greedy steps after it.
+    fn greedy(gm: &mut GpuModel, first: &[f32], n: usize) -> Vec<u32> {
+        let mut t = crate::ops::argmax(first) as u32;
+        let mut out = vec![];
+        for _ in 0..n { out.push(t); t = crate::ops::argmax(&gm.step(t).unwrap()) as u32; }
+        out
+    }
+
+    /// `greedy` through `step_greedy` (the argmax on the GPU), the decode of `generate` and `bench`.
+    fn greedy_gpu(gm: &mut GpuModel, first: &[f32], n: usize) -> Vec<u32> {
+        let mut t = crate::ops::argmax(first) as u32;
+        let mut out = vec![];
+        for _ in 0..n { out.push(t); t = gm.step_greedy(t).unwrap(); }
+        out
+    }
+
+    /// A greedy decode on the GPU's argmax past the K/V the prompt reserved grows the slot (`verify_greedy` had no
+    /// `kv_need` and wrote past the cap) and decodes what `step` does.
+    #[test]
+    fn greedy_decode_grows_past_the_prompt_reserve() {
+        with_growing_slot("greedy_decode_grows_past_the_prompt_reserve", |gm| {
+            let (p, n) = (prompt(700, 1), 400);
+            let first = gm.prefill(&p).unwrap();
+            let reserved = gm.kv_cap[0];
+            assert!(p.len() + n > reserved, "the decode stays inside the {reserved} rows the prompt reserved");
+            let got = greedy_gpu(gm, &first, n);
+            assert!(gm.kv_cap[0] >= p.len() + n - 1, "cap {} after {} positions", gm.kv_cap[0], gm.pos);
+            gm.reset().unwrap();
+            let again = gm.prefill(&p).unwrap();
+            assert_eq!(first, again);
+            let want = greedy(gm, &again, n);
+            let at = got.iter().zip(&want).position(|(a, b)| a != b);
+            eprintln!("greedy_decode_grows_past_the_prompt_reserve: cap {reserved} -> grown; step_greedy and step part at {at:?}");
+            assert_eq!(got, want, "step_greedy past the reserve decodes other tokens than step");
+            gm.reset().unwrap();
+        });
+    }
+
+    /// `reset` gives a grown slot's K/V back: the caches return to `kv0` positions and read zero, and the same prompt
+    /// after it computes the bits it did before the shrink (also the control that the next test's bitwise
+    /// comparison relies on).
+    #[test]
+    fn reset_shrinks_a_grown_slot() {
+        with_growing_slot("reset_shrinks_a_grown_slot", |gm| {
+            let (p, kv0) = (prompt(700, 0), gm.kv0);
+            let first = gm.prefill(&p).unwrap();
+            let grown = gm.kv_cap[0];
+            assert!(grown > kv0 && grown >= p.len(), "cap {grown} after {} tokens", p.len());
+            let lens: Vec<usize> = attn_kv(gm).iter().map(Vec::len).collect();
+            gm.reset().unwrap();
+            assert_eq!(gm.kv_cap[0], kv0);
+            assert!(gm.pos == 0 && gm.saved_ids.is_empty() && gm.sys.is_none());
+            for (i, (b, n)) in attn_kv(gm).iter().zip(&lens).enumerate() {
+                assert_eq!(b.len(), n / grown * kv0, "buffer {i}");
+                assert!(b.iter().all(|&x| x == 0), "buffer {i} is not zeroed");
+            }
+            let again = gm.prefill(&p).unwrap();
+            assert_eq!(gm.kv_cap[0], grown);
+            let diff = first.iter().zip(&again).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            eprintln!("reset_shrinks_a_grown_slot: max |dlogit| before and after the shrink {diff}");
+            assert!(first == again, "the prompt after the shrink computes other logits (max diff {diff})");
+        });
+    }
+
+    /// The serve flow of a reused prefix: a slot's state is saved at a grown K/V cap, another prompt parks it and
+    /// resets the slot (which shrinks its K/V to `kv0`), and the first prompt again takes it back (`unpark` regrows
+    /// the K/V and copies the parked rows in). The restored rows, the logits and 16 greedy tokens are those of the
+    /// slot before it shrank.
+    #[test]
+    fn unpark_regrows_a_shrunk_slot() {
+        with_growing_slot("unpark_regrows_a_shrunk_slot", |gm| {
+            gm.cache_ram = 4 << 30;
+            let resident = gm.cache.as_ref().map(|c| c.resident_count());
+            let (p, q, kv0) = (prompt(700, 0), prompt(40, 5), gm.kv0);
+            let k = p.len() - 1;
+            let rows = |gm: &GpuModel| -> Vec<Vec<u8>> { let cap = gm.kv_cap[0]; attn_kv(gm).into_iter().map(|b| b[..b.len() / cap * k].to_vec()).collect() };
+            let (l0, reused) = gm.prefill_cached(&p, 0, k).unwrap();
+            let grown = gm.kv_cap[0];
+            assert!(reused == 0 && grown > kv0, "reused {reused}, cap {grown}");
+            let kv_want = rows(gm);
+            let want = greedy(gm, &l0, 16);
+            // Another prompt parks P's state and resets the slot.
+            let (_, reused) = gm.prefill_cached(&q, 0, q.len() - 1).unwrap();
+            assert_eq!(reused, 0);
+            assert_eq!(gm.kv_cap[0], kv0, "the reset did not shrink the slot");
+            assert!(gm.parked.len() == 1 && gm.parked[0].ids == p[..k], "P's state is not parked");
+            // P again: its parked state comes back into the regrown K/V.
+            let (l1, reused) = gm.prefill_cached(&p, 0, k).unwrap();
+            assert_eq!(reused, k, "P's state was not taken back");
+            assert_eq!(gm.kv_cap[0], grown);
+            for (i, (a, b)) in rows(gm).iter().zip(&kv_want).enumerate() { assert!(a == b, "K/V buffer {i}: the restored rows differ"); }
+            let diff = l0.iter().zip(&l1).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            eprintln!("unpark_regrows_a_shrunk_slot: max |dlogit| of the never-shrunk and the unparked slot {diff}");
+            assert!(l0 == l1, "the unparked slot computes other logits (max diff {diff})");
+            assert_eq!(greedy(gm, &l1, 16), want);
+            assert_eq!(gm.cache.as_ref().map(|c| c.resident_count()), resident, "experts were released: placement changed");
+        });
+    }
+
+    /// A slot whose K/V cannot grow past `fail` positions keeps a sliding window and decodes on. Its reference is the
+    /// same prompt on a slot that holds every position and attends through the same window (`kv_win` set by hand,
+    /// nothing dropped): the windowed slot must give the same greedy tokens. The prompt is long enough that the QSA
+    /// indexer selects blocks inside the window, and the decode slides the window again. Also prints where a fresh
+    /// slot given only the window's last positions parts from it: that is not a sliding window of a model with
+    /// stacked attention and DeltaNet layers (the window's first K/V rows saw the positions before it), so it is
+    /// reported, not asserted.
+    #[test]
+    fn a_slot_that_cannot_grow_slides_its_window() {
+        with_growing_slot_ctx("a_slot_that_cannot_grow_slides_its_window", 8192, |gm| {
+            use std::sync::atomic::Ordering::Relaxed;
+            // 7020 positions end the prefill 21 rows short of the cap the window gets (4096), so the decode slides too.
+            let (p, n, fail) = (prompt(7020, 3), 40, 5632);
+            let deltas = gm.layers.iter().filter(|l| matches!(l.mixer, super::Mixer::Delta { .. })).count();
+            super::KV_FAIL_ABOVE.store(fail, Relaxed);
+            let first = gm.prefill(&p);
+            super::KV_FAIL_ABOVE.store(usize::MAX, Relaxed);
+            let first = first.unwrap();
+            let (cap, w, drop) = (gm.kv_cap[0], gm.kv_win[0], gm.kv_drop[0]);
+            eprintln!("windowed: cap {cap}, window {w}, dropped {drop} of {} positions; {deltas} DeltaNet layers", p.len());
+            assert!(cap <= fail && w > 0 && w == cap - gm.kv_slack() && drop > 0, "no window: cap {cap}, window {w}, drop {drop}");
+            let got = greedy_gpu(gm, &first, n);
+            assert!(gm.kv_drop[0] > drop, "the decode did not slide the window (drop {drop})");
+            // The last decode step's cell list (row 0, the last QSA layer): selective, and every cell inside the window.
+            let (q, row) = (gm.qsa.as_ref().unwrap(), gm.pos - 1 - gm.kv_drop[0]);
+            let sel = gm.gpu.get::<i32>(&q.sel, 0, q.sst).unwrap();
+            assert!(sel[0] >= 0, "the decode attended its window densely: QSA never selected");
+            let cells = &sel[1..1 + sel[0] as usize];
+            assert!(cells.iter().all(|&c| c as usize + w > row && c as usize <= row), "a QSA cell outside rows {} ..= {row}: {cells:?}", row + 1 - w);
+            // The reference: every position in the cache, the same window.
+            gm.reset().unwrap();
+            gm.kv_need(0, p.len() + n).unwrap();
+            gm.kv_win[0] = w;
+            gm.gpu.graph_clear().unwrap();
+            let l_ref = gm.prefill(&p).unwrap();
+            assert_eq!(gm.kv_drop[0], 0);
+            let diff = first.iter().zip(&l_ref).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+            let want = greedy_gpu(gm, &l_ref, n);
+            eprintln!("a_slot_that_cannot_grow_slides_its_window: max |dlogit| after the prompt, windowed vs reference {diff}");
+            eprintln!("  windowed  {got:?}\n  reference {want:?}");
+            assert_eq!(got, want, "the windowed slot decodes other tokens than the reference window");
+            // A fresh slot on the last `w` positions only.
+            gm.reset().unwrap();
+            let l_fresh = gm.prefill(&p[p.len() - w..]).unwrap();
+            let fresh = greedy_gpu(gm, &l_fresh, n);
+            match got.iter().zip(&fresh).position(|(a, b)| a != b) {
+                Some(i) => eprintln!("  fresh on the last {w} positions parts at step {i}: {fresh:?}"),
+                None => eprintln!("  fresh on the last {w} positions gives the same {n} tokens"),
+            }
+            gm.reset().unwrap();
+        });
     }
 }
 

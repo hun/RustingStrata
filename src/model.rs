@@ -330,6 +330,8 @@ impl<'a> Model<'a> {
                 let f = |k: &str| ag.meta.get(k).and_then(|v| v.as_f32());
                 let n_layer = u("dflash.block_count").context("dflash.block_count")?;
                 let block_size = u("dflash.block_size").unwrap_or(16).max(2);
+                // `dflash.mask_token_id`, or the tokenizer's mask token when the converter did not write the former
+                // (the DFlash2 GGUFs from incoai carry only `tokenizer.ggml.mask_token_id`).
                 let mask_token_id = u("dflash.mask_token_id")
                     .or_else(|| u("tokenizer.ggml.mask_token_id"))
                     .context("dflash.mask_token_id")? as u32;
