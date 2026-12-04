@@ -67,6 +67,7 @@ static KV_FAIL_ABOVE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// The narrower of two attention windows (0: none).
 fn win_min(a: usize, b: usize) -> usize { if a == 0 || b == 0 { a.max(b) } else { a.min(b) } }
 
+mod arena;
 mod prefill;
 
 /// A tensor `GpuModel::load_part` never uploads: the PLE table stays on the CPU.
@@ -735,7 +736,10 @@ impl<'a> GpuModel<'a> {
             anyhow::bail!("tensor {} has type {}, which the {} backend does not support yet", t.name, GgmlType::from_u32(t.ty)?.name(), gpu.name());
         }
         let c = &m.cfg;
-        let up = |name: &str| -> anyhow::Result<GpuTensor> { gpu.upload(&m.w.get(name)?) };
+        // The dense weights come from 64 MiB chunks on HIP (2 MiB rounding; see `arena`). The chunks may drop after
+        // the load: every view holds its chunk in the `Buf`'s keepalive.
+        let arena = arena::WeightArena::new(&*gpu);
+        let up = |name: &str| -> anyhow::Result<GpuTensor> { arena.upload(&*gpu, &m.w.get(name)?) };
         let lt_cache = std::cell::RefCell::new(HashMap::<(usize, String), GpuTensor>::new());
         let lt = |il: usize, s: &str| -> anyhow::Result<GpuTensor> {
             let p = c.phys_layer.get(il).copied().unwrap_or(il);
@@ -744,7 +748,7 @@ impl<'a> GpuModel<'a> {
                     return Ok(cached.clone());
                 }
             }
-            let gt = gpu.upload(&m.w.layer(il, s)?)?;
+            let gt = arena.upload(&*gpu, &m.w.layer(il, s)?)?;
             lt_cache.borrow_mut().insert((p, s.to_string()), gt.clone());
             Ok(gt)
         };
@@ -1288,6 +1292,9 @@ impl<'a> GpuModel<'a> {
         let prefetch = c.is_moe() && gpu.moe_prefetch_supported() && want_prefetch;
         let pids = if prefetch { Some(gpu.zeros::<i32>((c.n_layer + 1) * c.n_expert_used)?) } else { None };
         let mb = |b: usize| b as f64 / 1048576.0;
+        if let Some((chunks, bytes)) = arena.summary() {
+            crate::say!("dense weights: {chunks} arena chunks, {} MB of them used", bytes >> 20);
+        }
         crate::say!(
             "plan: weights+state+scratch {:.0} MB (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB), expert slots {:.0} MB, resident experts {}/{}",
             // The scratch is allocated after `free1` now; it is counted here and not in the expert slots, a lent slab
