@@ -1220,8 +1220,12 @@ impl<'a> GpuModel<'a> {
         // leaves room for it: the scratch's small buffers always, and its slab unless a pool lends it. A lent slab
         // sits inside the pools' budget, so the experts get the same bytes either way, as many as when the scratch
         // was allocated before `free1`; the margin stays free for the check below.
+        // AFTER_POOLS covers what `small` does not: the cache's own tables, the worker's mailbox, and HIP rounding
+        // each of these buffers up to 2 MiB. Without it the pools ended exactly at the margin and the check below
+        // failed by 3 MB (Qwen3.6 on HIP at a 512 MB margin, once the dense weights stopped leaving rounding slack).
+        const AFTER_POOLS: usize = 16 << 20;
         let small = pf_chunk.map_or(0, |n| prefill::Scratch::small_bytes(m, n));
-        let avail = free1.saturating_sub(vram_margin).saturating_sub(small);
+        let avail = free1.saturating_sub(vram_margin).saturating_sub(small).saturating_sub(AFTER_POOLS);
         // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
         // split test relies on); the scratch then keeps its own slab, so the override is what the experts get.
         let expert_mb = std::env::var("STRATA_EXPERT_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|_| c.is_moe());
