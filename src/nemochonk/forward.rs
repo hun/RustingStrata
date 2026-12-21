@@ -14,6 +14,8 @@ use anyhow::Result;
 use half::f16;
 use rayon::prelude::*;
 
+mod mtp;
+
 /// Weights of one residual-stream read and write.
 struct Hc {
     read: Vec<f32>,
@@ -93,6 +95,12 @@ pub struct NemoModel<'a> {
     chk: Vec<Vec<f32>>,
     /// The same, right after each layer's mixer.
     chk_mid: Vec<Vec<f32>>,
+    /// The MTP head and its state (`mtp.rs`), once `attach_mtp` has loaded it.
+    mtp: Option<mtp::Head<'a>>,
+    /// The head's input row of every token of the last forward, while a head is attached.
+    rows: Vec<Vec<f32>>,
+    /// The next forward returns the logits of every token, not the last one's.
+    all_logits: bool,
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
@@ -328,6 +336,9 @@ impl<'a> NemoModel<'a> {
             force_host: false,
             chk: vec![],
             chk_mid: vec![],
+            mtp: None,
+            rows: vec![],
+            all_logits: false,
             _repacked: packs.boxes,
         })
     }
@@ -339,6 +350,7 @@ impl<'a> NemoModel<'a> {
         self.dev_rows = 0;
         for k in &mut self.kv { *k = Kv::default(); }
         self.toks.clear();
+        if let Some(h) = &mut self.mtp { h.reset(); }
     }
 
     /// Dump or print `v`, token-major (`llama.cpp` layout), when tracing is on.
@@ -560,7 +572,11 @@ impl<'a> NemoModel<'a> {
         got
     }
 
-    pub fn step(&mut self, tok: u32) -> Vec<f32> { self.forward(&[tok], true) }
+    pub fn step(&mut self, tok: u32) -> Vec<f32> {
+        let logits = self.forward(&[tok], true);
+        self.head_catch_up();
+        logits
+    }
 
     /// Run `toks` through the model; logits only for the last one. All but the last go in chunks of
     /// `STRATA_NEMO_CHUNK` tokens (default 1024; a tensor dump takes the prompt whole).
@@ -571,6 +587,7 @@ impl<'a> NemoModel<'a> {
             let n = (toks.len() - done).min(chunk.max(1));
             let last = done + n == toks.len();
             let out = self.forward(&toks[done..done + n], last);
+            self.head_catch_up();
             done += n;
             if last { return out; }
             crate::term::prefilled(n);
@@ -620,7 +637,7 @@ impl<'a> NemoModel<'a> {
         // A prompt chunk: the recurrent layers run on the GPU too, their state staying there.
         if nt > 1 && !dump && !self.force_host && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none() { self.open_gdev(); }
         let gpu_chunk = nt > 1 && !dump && !self.force_host && !self.gdev.is_empty() && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none();
-        if gpu_gdp && self.ndev.is_some() && p0 < super::dev::CTX {
+        if gpu_gdp && self.ndev.is_some() && p0 < super::dev::CTX && self.mtp.is_none() {
             self.rec_to_device();
             self.kv_to_device(p0);
             return self.forward_dev(toks[0], want, p0, t0);
@@ -679,14 +696,19 @@ impl<'a> NemoModel<'a> {
             if self.force_host { self.chk.push(xs[0].clone()); }
         }
         let mut logits = vec![];
+        // A head reads the normed trunk row of every token; else only the last one is needed, and only when `want`.
+        let all = self.mtp.is_some();
+        let hs = if all || want { self.read(if all { &xs[..] } else { &xs[nt - 1..] }, &self.head_read, &self.out_norm) } else { vec![] };
         if want {
-            let last = &xs[nt - 1..];
-            let mut cur = self.read(last, &self.head_read, &self.out_norm).pop().unwrap();
-            self.tr("result_norm", -1, &cur);
-            logits = vec![0f32; self.out_w.rows];
-            self.out_w.matvec(&cur, &mut logits);
-            cur.clear();
+            let from = if self.all_logits { 0 } else { hs.len() - 1 };
+            if let Some(cur) = hs.last() { self.tr("result_norm", -1, cur); }
+            for cur in &hs[from..] {
+                let at = logits.len();
+                logits.resize(at + self.out_w.rows, 0f32);
+                self.out_w.matvec(cur, &mut logits[at..]);
+            }
         }
+        self.rows = if all { hs } else { vec![] };
         if std::env::var_os("STRATA_DS_PROF").is_some() {
             use std::sync::atomic::Ordering::Relaxed;
             eprintln!("PROF {nt} at {p0}: {:.0} ms (mixers {:.0}, ffn {:.0}), {} GPU round trips", t0.elapsed().as_secs_f64() * 1e3, t_mix * 1e3, t_ffn * 1e3,
@@ -760,6 +782,11 @@ impl<'a> NemoModel<'a> {
                 M_PROJ_NS.swap(0, Relaxed) as f64 / 1e6, M_UP_NS.swap(0, Relaxed) as f64 / 1e6, HITS[0].swap(0, Relaxed), HITS[1].swap(0, Relaxed), ADMITS.swap(0, Relaxed));
         }
         logits
+    }
+
+    /// Layer `il`; the MTP head is the one after the last.
+    fn layer_at(&self, il: usize) -> &Layer<'a> {
+        if il < self.layers.len() { &self.layers[il] } else { &self.mtp.as_ref().expect("nemochonk: no MTP head").layer }
     }
 
     fn dense(&self, up: &Mat, down: &Mat, curs: &[Vec<f32>]) -> Vec<Vec<f32>> {
@@ -876,7 +903,7 @@ impl<'a> NemoModel<'a> {
     /// Attention layer: one K/V head, no positions, over the keys the indexer picks (all of them while the context is
     /// no longer than `top_k`).
     fn attention(&self, il: usize, curs: &[Vec<f32>], p0: usize, kv: &mut Kv) -> Vec<Vec<f32>> {
-        let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, q_norm, k_norm } = &self.layers[il].mixer else { unreachable!() };
+        let Mixer::Attn { q, k, v, o, idx_k, idx_q, idx_w, q_norm, k_norm } = &self.layer_at(il).mixer else { unreachable!() };
         let cfg = &self.cfg;
         let (nh, hd, nt) = (cfg.n_head, cfg.head_dim, curs.len());
         let (ih, id) = (cfg.idx_heads, cfg.idx_dim);
@@ -1157,7 +1184,7 @@ impl<'a> NemoModel<'a> {
 
     /// Latent MoE: routing on `routed`, experts on its 768-wide projection, the shared expert on `curs`.
     fn moe(&self, il: usize, curs: &[Vec<f32>], routed: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        let Some((_, _, Ffn::Moe { gate_inp, bias, lat_down, up_exps, down_exps, up_sh, down_sh, .. })) = &self.layers[il].ffn else { unreachable!() };
+        let Some((_, _, Ffn::Moe { gate_inp, bias, lat_down, up_exps, down_exps, up_sh, down_sh, .. })) = &self.layer_at(il).ffn else { unreachable!() };
         let cfg = &self.cfg;
         let (ne, nl, nt) = (cfg.n_expert, cfg.latent, curs.len());
         let rs = rows_of(routed);
@@ -1349,7 +1376,7 @@ impl<'a> NemoModel<'a> {
 
     /// The latent sums of a MoE layer: normed, projected back up, and the shared expert's rows added.
     fn moe_finish(&self, il: usize, sums: Vec<Vec<f32>>, shared: Vec<f32>, nt: usize) -> Vec<Vec<f32>> {
-        let Some((_, _, Ffn::Moe { lat_up, routed_norm, down_sh, .. })) = &self.layers[il].ffn else { unreachable!() };
+        let Some((_, _, Ffn::Moe { lat_up, routed_norm, down_sh, .. })) = &self.layer_at(il).ffn else { unreachable!() };
         let (cfg, nl) = (&self.cfg, self.cfg.latent);
         debug_assert_eq!(sums.len(), nt);
         let mut latent: Vec<Vec<f32>> = sums.iter().map(|sum| {
