@@ -224,9 +224,10 @@ with `--draft-model`. The target does not have an MTP head. Use the chat complet
 
 A Mistral hybrid model: recurrent layers and attention layers over three residual streams, a latent MoE with 512
 experts. The loader follows llama.cpp PR 35028. The model's own precision is MXFP4: the file llama.cpp's converter
-makes from Mistral's weights (MXFP4 experts, the rest BF16; the MTP head is a separate `mtp-*.gguf`) runs on Vulkan, HIP
-and the CPU (HIP also runs AtomicChat's MXFP4_MOE build: MXFP4 experts, the rest Q8_0). CUDA has no MXFP4 kernels and
-stops at load with that message; `STRATA_DS_GPU=0` runs it on the CPU.
+makes from Mistral's weights (MXFP4 experts, the rest BF16, the MTP head inside) runs on Vulkan, HIP and the CPU.
+ggml-org's MXFP4 file has the head in a separate `mtp-*.gguf`. HIP also runs AtomicChat's MXFP4_MOE build (MXFP4
+experts, the rest Q8_0). CUDA has no MXFP4 kernels and stops at load with that message; `STRATA_DS_GPU=0` runs it on
+the CPU.
 
 ```bash
 rustingstrata serve --backend vulkan --model NemoChonk-Nano-IQ2_M.gguf
