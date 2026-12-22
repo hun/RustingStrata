@@ -101,6 +101,9 @@ pub struct NemoModel<'a> {
     rows: Vec<Vec<f32>>,
     /// The next forward returns the logits of every token, not the last one's.
     all_logits: bool,
+    /// How often the prompt's chunks used each expert (`[layer][expert]`, the MTP head's layer last), in tokens, and the
+    /// tokens counted; older chunks count half (`reseed_experts`).
+    uses: std::sync::Mutex<(Vec<f32>, f32)>,
     /// Heap bytes of the MXFP8 matrices (`repack_fp8`) the `Mat`s point into: read through those `Mat`s only, never
     /// through this field. Declared last, so it drops after them; a `Mat` copied out of the model must not outlive it.
     _repacked: Vec<Box<[u8]>>,
@@ -339,6 +342,7 @@ impl<'a> NemoModel<'a> {
             mtp: None,
             rows: vec![],
             all_logits: false,
+            uses: Default::default(),
             _repacked: packs.boxes,
         })
     }
@@ -351,6 +355,7 @@ impl<'a> NemoModel<'a> {
         for k in &mut self.kv { *k = Kv::default(); }
         self.toks.clear();
         if let Some(h) = &mut self.mtp { h.reset(); }
+        *self.uses.lock().unwrap() = Default::default();
     }
 
     /// Dump or print `v`, token-major (`llama.cpp` layout), when tracing is on.
@@ -589,10 +594,30 @@ impl<'a> NemoModel<'a> {
             let out = self.forward(&toks[done..done + n], last);
             self.head_catch_up();
             done += n;
-            if last { return out; }
+            if last { self.reseed_experts(); return out; }
             crate::term::prefilled(n);
         }
         vec![]
+    }
+
+    /// After a prompt: the expert cache takes the experts the prompt used most (`Dev::reseed`), so decode starts with
+    /// them instead of whatever the first chunk touched first. `STRATA_NEMO_RESEED` caps the experts copied (0: off);
+    /// `STRATA_NEMO_NOADMIT` keeps the cache as it is.
+    fn reseed_experts(&self) {
+        let max: usize = std::env::var("STRATA_NEMO_RESEED").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+        let (uses, nt) = std::mem::take(&mut *self.uses.lock().unwrap());
+        if max == 0 || nt < 64.0 || std::env::var_os("STRATA_NEMO_NOADMIT").is_some() { return; }
+        let Some(d) = crate::deepseek::mat::dev::get() else { return };
+        let (t0, ne) = (std::time::Instant::now(), self.cfg.n_expert);
+        let mut all = vec![];
+        for il in 0..uses.len() / ne {
+            let Some((_, _, Ffn::Moe { up_exps, down_exps, .. })) = &self.layer_at(il).ffn else { continue };
+            let mat = |m: Mat<'a>| (m.data, m.ty, m.rows, m.cols, m.scale);
+            for e in 0..ne { all.push(([mat(up_exps.expert_host(e, ne)), mat(down_exps.expert_host(e, ne))], uses[il * ne + e] / nt)); }
+        }
+        // A swap costs about one CPU expert run a few times over: it must save a use in some 50 tokens.
+        let n = d.lock().unwrap().reseed(&all, 0.02, max);
+        if std::env::var_os("STRATA_DS_PROF").is_some() { eprintln!("PROF reseed: {n} experts in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3); }
     }
 
     /// `STRATA_NEMO_CHECK_DEV=1`: each all-device decode token is also run on the host path from the same state, and
@@ -1258,6 +1283,17 @@ impl<'a> NemoModel<'a> {
         }
         ROUTE_NS.fetch_add(t_route.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let big = nt >= gpu_moe_min() && crate::deepseek::mat::dev_info().is_some();
+        if big {
+            let mut u = self.uses.lock().unwrap();
+            let (uses, total) = &mut *u;
+            uses.resize((self.layers.len() + self.mtp.is_some() as usize) * ne, 0.0);
+            // The first layer with experts starts a chunk.
+            if (0..il).all(|l| !matches!(self.layers[l].ffn, Some((_, _, Ffn::Moe { .. })))) {
+                uses.iter_mut().for_each(|x| *x *= 0.5);
+                *total = 0.5 * *total + nt as f32;
+            }
+            for (&e, t) in &by_e { uses[il * ne + e] += t.len() as f32; }
+        }
         let (sums, shared): (Vec<Vec<f32>>, Vec<f32>) = if big {
             self.moe_experts_chunk(&by_e, &sels, &lat, &sh_act, up_exps, down_exps, down_sh, pre_shared)
         } else {
