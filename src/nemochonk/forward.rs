@@ -687,9 +687,10 @@ impl<'a> NemoModel<'a> {
         if nt > 1 && !dump && !self.force_host && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none() { self.open_gdev(); }
         let gpu_chunk = nt > 1 && !dump && !self.force_host && !self.gdev.is_empty() && std::env::var_os("STRATA_NEMO_NOGDPCHUNK").is_none();
         let pair = gpu_chunk && mid.is_some();
-        if (gpu_gdp || pair) && self.ndev.is_some() && p0 + nt <= super::dev::CTX {
+        if (gpu_gdp || pair) && self.ndev.is_some() && (p0 + nt <= super::dev::CTX || std::env::var_os("STRATA_NEMO_NODEVLONG").is_none()) {
             self.rec_to_device();
-            self.kv_to_device(p0);
+            // Past `CTX` keys the attention layers run from the host caches, between two stretches of device layers.
+            if p0 + nt <= super::dev::CTX { self.kv_to_device(p0); } else { self.kv_to_host(); }
             return self.forward_dev(toks, want, p0, t0);
         }
         self.kv_to_host();
@@ -803,11 +804,24 @@ impl<'a> NemoModel<'a> {
         for il in 0..cfg.n_layer {
             let t1 = std::time::Instant::now();
             let l = &self.layers[il];
+            if let (Mixer::Attn { .. }, false) = (&l.mixer, self.kv_dev) {
+                {
+                    let d = lock();
+                    if matches!(&l.ffn, Some((_, _, Ffn::Moe { .. }))) { nd.route_read(&d, il, nt, cfg.eps).expect("nemochonk: router input"); }
+                }
+                let curs = nd.mixer_in(&lock(), il, nt, cfg.eps).expect("nemochonk: attention input");
+                let mut kv = std::mem::take(&mut self.kv[il]);
+                let upd = self.attention(il, &curs, p0, &mut kv);
+                self.kv[il] = kv;
+                nd.mixer_out(&lock(), il, &upd).expect("nemochonk: attention output");
+            }
             // The device lock is held for the queued ops and the readback only: the host FFN takes it for its own GPU work.
             let fin = {
                 let d = lock();
-                if matches!(&l.ffn, Some((_, _, Ffn::Moe { .. }))) { nd.route_read(&d, il, nt, cfg.eps).expect("nemochonk: router input"); }
+                let host_attn = matches!(l.mixer, Mixer::Attn { .. }) && !self.kv_dev;
+                if !host_attn && matches!(&l.ffn, Some((_, _, Ffn::Moe { .. }))) { nd.route_read(&d, il, nt, cfg.eps).expect("nemochonk: router input"); }
                 match &l.mixer {
+                    Mixer::Attn { .. } if host_attn => Some(()),
                     Mixer::Gdp { q, k, v, o, gate, alpha, beta, .. } =>
                         nd.mix_gdp(&d, il, self.gdev[il].as_ref().unwrap(), [q, k, v, alpha, beta, gate], o, nt, nt > 1, (h, dk, dv, r), cfg.eps, cfg.decay_min),
                     Mixer::Attn { q, k, v, o, idx_k, .. } =>
@@ -839,7 +853,7 @@ impl<'a> NemoModel<'a> {
                 eprintln!("CHECK dev layer {il} ({}): streams rel err {:.2e}", if matches!(l.mixer, Mixer::Gdp { .. }) { "gdp" } else { "attn" }, (num / den.max(1e-30)).sqrt());
             }
         }
-        self.dev_rows = p0 + nt;
+        if self.kv_dev { self.dev_rows = p0 + nt; }
         let from = if !want { nt } else if self.all_logits { 0 } else { nt - 1 };
         // An MTP head reads the normed trunk row of every token.
         let all = self.mtp.is_some();
@@ -1001,7 +1015,9 @@ impl<'a> NemoModel<'a> {
         let scale = 1.0 / (hd as f32).sqrt();
         let (kc, vc, ic) = (&kv.k, &kv.v, &kv.idx);
         let t_core = std::time::Instant::now();
-        if sel_on && fast() && !self.force_host && !self.dumping()
+        // A decode step takes the card's sparse attention on Vulkan; a prompt chunk, and CUDA, only with `STRATA_NEMO_FAST`.
+        let sparse = fast() || nt <= super::dev::ROWS && crate::deepseek::mat::dev_info().is_some_and(|i| i.0 == "vulkan");
+        if sel_on && sparse && !self.force_host && !self.dumping()
             && (ih, id, cfg.idx_top_k, nh, hd) == (4, 128, 2048, 16, 256)
             && std::env::var_os("STRATA_NEMO_NOGPUATT").is_none()
             && let Some(d) = crate::deepseek::mat::dev::get()
