@@ -88,6 +88,7 @@ impl<'a> NemoModel<'a> {
         self.mtp = Some(head);
         // The head starts from whatever the trunk has seen: its cache is empty, so the trunk must too.
         anyhow::ensure!(self.toks.is_empty(), "attach_mtp: the model has run already");
+        self.pin_experts(g);
         Ok(())
     }
 
