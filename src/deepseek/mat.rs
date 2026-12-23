@@ -1232,8 +1232,10 @@ pub(crate) mod dev {
         /// `(data, type, rows, cols, scale)`), then copy the most used of them into the slots of the least used resident
         /// expert when it has been used more often (by more than one). One expert at most a call: a copy over PCIe costs
         /// as much as the CPU takes for several experts, so a slot changes hands only for a lasting difference.
-        /// The victim's slots were not touched in the last 96 lookups and the caller has synchronised the queue, so no
-        /// kernel still reads them. Returns the index of the candidate that now is resident.
+        /// The victim's slots were not touched in the last 96 lookups, which keeps them out of the caller's own layer.
+        /// Kernels of earlier layers that read them may still be queued on HIP, whose one stream runs the copy behind them;
+        /// on another backend the caller has synchronised the queue.
+        /// Returns the index of the candidate that now is resident.
         pub fn admit(&mut self, cands: &[[(&[u8], GgmlType, usize, usize, f32); 2]]) -> Option<usize> {
             self.reclaim();
             let mut best: Option<(usize, f32)> = None;
@@ -1773,15 +1775,35 @@ pub(crate) mod dev {
         /// into one buffer for the call, so the caller bounds how many it passes. None when a matrix is on another GPU
         /// or the chunk does not fit the scratch buffers.
         pub fn relu2_chunk(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], x: &[f32], k: usize, lim: f32) -> Option<Vec<f32>> {
+            let p = &self.parts[self.part_of(ups.first()?)?];
+            let (nt, nl) = (x.len() / ups[0].cols, downs[0].rows);
+            let t0 = std::time::Instant::now();
+            let xb = if x.len() > p.x.len() / 4 { Some(p.be.alloc(4 * x.len()).ok()?) } else { None };
+            let xd = xb.as_ref().unwrap_or(&p.x);
+            p.be.put(x, xd, 0).ok()?;
+            RELU2_T[1].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            let b = self.relu2_queue(ups, downs, pairs, xd.addr(), nt, k, lim, &|meta, to| p.be.htod(meta, to, 0).ok())?;
+            let t2 = std::time::Instant::now();
+            trip();
+            let y = p.be.get(&b, 0, nt * nl).ok()?;
+            RELU2_T[2].fetch_add(t2.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            Some(y)
+        }
+        /// `relu2_chunk` on `nt` device rows at `xa`, queued without a readback: the sums (`nt` rows) are at the start of
+        /// the buffer returned, the shared section scratch, until a later op on the main queue writes there. `put_meta`
+        /// queues the copy of the kernels' index lists into the buffer it is given. On None nothing of the result may be used.
+        #[allow(clippy::too_many_arguments)]
+        pub fn relu2_queue(&self, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], xa: u64, nt: usize, k: usize, lim: f32, put_meta: &dyn Fn(&[u8], &Buf) -> Option<()>) -> Option<Buf> {
             use crate::backend::GEMM_BM;
             let t0 = std::time::Instant::now();
             let d = self.part_of(ups.first()?)?;
             if ups.iter().chain(downs).any(|m| self.part_of(m) != Some(d) || m.scale != 1.0) { return None; }
             let (p, nf, nl) = (&self.parts[d], downs[0].cols, downs[0].rows);
-            let (n, nt, np) = (ups.len(), x.len() / ups[0].cols, pairs.iter().map(|v| v.len()).sum::<usize>());
+            let (n, np) = (ups.len(), pairs.iter().map(|v| v.len()).sum::<usize>());
             let sides = [ups, downs];
-            // Keep the staging area after the output rows. The synchronous readback
-            // below finishes both GEMMs before the next group reuses this scratch.
+            // Keep the staging area after the output rows. A later group's copies and
+            // kernels are behind this one's on the main queue when they reuse it, and
+            // a free of the old scratch, when it grows, waits for the queue (hipFree).
             let need = 4 * (nt * nl + np * (nf + nl));
             let (b, off) = sections(p, &[need.next_multiple_of(64), Self::stage_bytes(&sides)])?;
             let ptrs = self.stage_weights(p, &sides, &b, off[1])?;
@@ -1808,13 +1830,10 @@ pub(crate) mod dev {
             }
             let (n_tiles, ints) = (tiles.len() / 4, 2 * tiles.len());
             if np == 0 || ints + np + 2 * nt * k > p.y.len() / 4 { return None; }
-            let xb = if x.len() > p.x.len() / 4 { Some(p.be.alloc(4 * x.len()).ok()?) } else { None };
-            let xd = xb.as_ref().unwrap_or(&p.x);
             // Only the combine adds to old values. Both GEMMs overwrite every pair.
             p.be.memset(&Buf::new(b.addr(), 4 * nt * nl, b.clone())).ok()?;
             let (ia, ya) = (|i: usize| p.y.addr() + 4 * i as u64, |i: usize| b.addr() + 4 * i as u64);
             let (act, down) = (nt * nl, nt * nl + np * nf);
-            p.be.put(x, xd, 0).ok()?;
             // One copy for the two tile lists, input row indices, weights and inverse map.
             let mut meta = Vec::with_capacity(4 * (ints + np + 2 * nt * k));
             // Decode has just one activation per selected expert. Put both ID lists in
@@ -1834,27 +1853,22 @@ pub(crate) mod dev {
             meta.extend_from_slice(bytes_of(&xrow));
             meta.extend_from_slice(bytes_of(&wts));
             meta.extend_from_slice(bytes_of(&inv));
-            p.be.htod(&meta, &p.y, 0).ok()?;
+            put_meta(&meta, &p.y)?;
             let t1 = std::time::Instant::now();
             let [(ut, ur, uc), (dt, dr, dc)] = shape;
             if let Some((up, dn)) = vectors {
-                p.be.moe_gemv(ut, ur, uc, up.0, up.1, ia(0), n, xd.addr(), uc, n, ya(act), None, 0).ok()?;
+                p.be.moe_gemv(ut, ur, uc, up.0, up.1, ia(0), n, xa, uc, n, ya(act), None, 0).ok()?;
                 p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
                 p.be.moe_gemv(dt, dr, dc, dn.0, dn.1, ia(n), n, ya(act), nf, 1, ya(down), None, 0).ok()?;
             } else {
-                p.be.gemm(ut, ur, uc, ia(0), n_tiles, xd.addr(), uc, nt, ia(ints), ya(act), nf, 0).ok()?;
+                p.be.gemm(ut, ur, uc, ia(0), n_tiles, xa, uc, nt, ia(ints), ya(act), nf, 0).ok()?;
                 p.be.relu_sqr(ya(act), np * nf, lim).ok()?;
                 p.be.gemm(dt, dr, dc, ia(4 * n_tiles), n_tiles, ya(act), nf, np, 0, ya(down), nl, 0).ok()?;
             }
             p.be.moe_combine_seq(b.addr(), ya(down), ia(ints + np), ia(ints + np + nt * k), k, 0, 0, nl, nt).ok()?;
-            let t2 = std::time::Instant::now();
-            trip();
-            let y = p.be.get(&b, 0, nt * nl).ok()?;
-            let t3 = std::time::Instant::now();
             RELU2_T[0].fetch_add((t1 - t0).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            RELU2_T[1].fetch_add((t2 - t1).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            RELU2_T[2].fetch_add((t3 - t2).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            Some(y)
+            RELU2_T[1].fetch_add(t1.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            Some(b)
         }
         /// A device copy of `v` on the first GPU. Up to `SMALL_MAX` bytes it is a slice of a shared 4 MiB chunk (256 B
         /// aligned), because a HIP allocation rounds up to 2 MiB and NemoChonk's ~480 per-layer vectors would otherwise

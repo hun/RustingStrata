@@ -1272,7 +1272,7 @@ fn kernel_names(wmma: bool) -> Vec<String> {
     // The repack and its GEMMs exist only in the WMMA build (`GEMMI_WMMA`).
     if wmma { v.extend(["repack_q6k", "gemmi_q6_k_r", "gemmis_q6_k_r"].map(String::from)); }
     v.extend(["mla_attn_wmma", "idx_score_wmma", "attn_prefill_gather_wmma", "mla_qpack", "swiglu_q2", "hc_up_mix_q8_0", "qsa_sel_hist", "qsa_sel_count", "qsa_sel_write", "rms_norm_streams_q8", "dense_prefetch",
-              "relu_sqr", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
+              "relu_sqr", "nemo_copy", "nemo_read", "nemo_write", "nemo_kv", "nemo_attn", "nemo_attn_chunk", "nemo_gdp", "nemo_conv_chunk", "nemo_gdp_scan", "nemo_gdp_norm"].map(String::from));
     // MXFP4 is compiled HIP-only (`ITYPES_EXTRA` in kernels.cu); the names match `kernel_names_with`'s list for one type.
     v.extend(["dequant", "dequant_h", "dequant_hg", "gemv", "gemvn", "moe_gemv", "gemm", "gemms", "gemmm"].iter().map(|p| format!("{p}_mxfp4")));
     v.extend(["gemv", "gemvn", "moe_gemv", "gemvr"].iter().flat_map(|p| [format!("{p}_mxfp4"), format!("{p}_mxfp4_p")]));
@@ -1944,6 +1944,12 @@ impl Backend for Gpu {
 
     fn relu_sqr(&self, x: u64, n: usize, lim: f32) -> anyhow::Result<()> {
         launch!(self, "relu_sqr", Self::grid(n), x, n as i32, lim);
+        Ok(())
+    }
+
+    fn nemo_copy(&self, src: u64, dst: u64, n: usize, flag: Option<(u64, u32)>) -> anyhow::Result<()> {
+        let (at, seq) = flag.unwrap_or((0, 0));
+        launch!(self, "nemo_copy", cfg((1, 1), 256, 0), src, dst, n as i32, at, seq);
         Ok(())
     }
 

@@ -9651,6 +9651,16 @@ extern "C" __global__ void relu_sqr(float* x, int n, float lim) {
     x[i] = v * v;
 }
 
+// Copy of n words between VRAM and mapped host memory, in order with the kernels around it. One workgroup, 256 threads.
+// With `flag` (host memory) it is set to `seq` once every word is visible to the host, which polls it.
+extern "C" __global__ void nemo_copy(const unsigned* src, unsigned* dst, int n, unsigned* flag, unsigned seq) {
+    for (int i = threadIdx.x; i < n; i += 256) dst[i] = src[i];
+    if (!flag) return;
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) { *(volatile unsigned*)flag = seq; __threadfence_system(); }
+}
+
 // NemoChonk block input, one token: o = rms_norm(w[0] x[0] + w[1] x[1] + w[2] x[2]) * norm, over the three streams
 // x[s * n ..]. One workgroup, 256 threads.
 extern "C" __global__ void nemo_read(const float* x, const float* w, const float* norm, float* o, int n, float eps) {

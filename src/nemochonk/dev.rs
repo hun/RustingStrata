@@ -20,7 +20,8 @@ pub(super) struct DevHc(pub(super) Buf);
 
 pub(super) struct DevKv { pub kc: Buf, pub vc: Buf, pub ic: Buf, pub nw: Buf, pub nb: Buf }
 
-pub(super) struct DevFfn { pub norm: Buf, pub hc: DevHc, pub route: Option<(Buf, Buf)> }
+/// `rnorm`: the MoE's `routed_norm`, with `NemoDev::ov`.
+pub(super) struct DevFfn { pub norm: Buf, pub hc: DevHc, pub route: Option<(Buf, Buf)>, pub rnorm: Option<Buf> }
 
 pub(super) struct DevLayer { pub attn_norm: Buf, pub attn_hc: DevHc, pub ffn: Option<DevFfn>, pub kv: Option<DevKv> }
 
@@ -41,6 +42,79 @@ pub(super) struct NemoDev {
     pub head_read: Buf,
     pub out_norm: Buf,
     pub layers: Vec<DevLayer>,
+    /// `STRATA_NEMO_OVERLAP`: the FFN runs on the queue too.
+    pub ov: Option<Overlap>,
+}
+
+/// Buffers of the decode order that keeps the queue filled while the host runs experts (`NemoModel::ffn_queued`). Every
+/// device write goes to the one main queue, so a device buffer may be reused while earlier work still reads it. The
+/// host's own writes are not on that queue: each layer has its own part of `mail` for them, written once a forward, and a
+/// forward ends with the queue empty.
+pub(super) struct Overlap {
+    ne: usize,
+    nl: usize,
+    /// Tokens and experts a token the parts of `mail` are sized for.
+    cap: usize,
+    k: usize,
+    /// For `cap` tokens the router logits and the latents (contiguous), the FFN's up rows, the shared expert's rows, the
+    /// normed latent sums, and the sums of a layer without experts on the card.
+    buf: Buf,
+    act: usize,
+    mail: Buf,
+    host: HostPtr,
+    seq: std::sync::atomic::AtomicU32,
+}
+
+struct HostPtr(*mut u32);
+// SAFETY: the mapping lives as long as `Overlap::mail`; one forward at a time uses it (`&mut NemoModel`).
+unsafe impl Send for HostPtr {}
+unsafe impl Sync for HostPtr {}
+
+impl Overlap {
+    /// Words before the router rows in `mail`: the flag, on a cache line of its own.
+    const HEAD: usize = 16;
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(d: &Dev, layers: usize, ne: usize, nl: usize, k: usize, cap: usize, act: usize, n: usize) -> Option<Self> {
+        let (mail, host) = be(d).host_mailbox(Self::HEAD + cap * (ne + nl) + layers * cap * (Self::meta(k) + nl)).ok()?;
+        Some(Overlap { ne, nl, cap, k, buf: zeros(d, cap * (ne + nl + act + n + 2 * nl))?, act, mail, host: HostPtr(host), seq: Default::default() })
+    }
+
+    /// Words of a token's part of the index lists of `Dev::relu2_queue`: two 4-word tiles, a row index, a weight and an
+    /// inverse index for each of its `k` experts.
+    fn meta(k: usize) -> usize { 11 * k }
+
+    /// Device address of part `i` of `buf`: latents, up rows, shared rows, normed sums, sums.
+    fn at(&self, i: usize, n: usize) -> u64 {
+        let sizes = [self.ne, self.nl, self.act, n, self.nl];
+        self.buf.addr() + 4 * (self.cap * sizes[..=i].iter().sum::<usize>()) as u64
+    }
+
+    /// Copy `v` into layer `il`'s part of `mail`, at its index lists or (`sums`) after them; its device address.
+    fn post(&self, il: usize, sums: bool, v: &[u8]) -> Option<u64> {
+        let (meta, nl) = (self.cap * Self::meta(self.k), self.cap * self.nl);
+        if v.len() > 4 * if sums { nl } else { meta } { return None; }
+        let at = Self::HEAD + self.cap * (self.ne + self.nl) + il * (meta + nl) + if sums { meta } else { 0 };
+        // SAFETY: in the mapping by the check above; no queued copy reads this layer's part (see `Overlap`).
+        unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), self.host.0.add(at).cast(), v.len()) };
+        Some(self.mail.addr() + 4 * at as u64)
+    }
+
+    /// Wait for the router rows of `NemoDev::route` number `seq`: the logits and the latents of `nt` tokens. Takes no
+    /// device lock and leaves the work queued behind them running.
+    pub fn wait(&self, seq: u32, nt: usize) -> (&[f32], &[f32]) {
+        let t = std::time::Instant::now();
+        let mut n = 0u32;
+        // SAFETY: the mapping holds the flag and the rows; `nemo_copy` writes the flag after them.
+        while unsafe { std::ptr::read_volatile(self.host.0) } != seq {
+            std::hint::spin_loop();
+            n = n.wrapping_add(1);
+            assert!(n % (1 << 16) != 0 || t.elapsed().as_secs() < 10, "nemochonk: the card did not return the router's rows");
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        let rows = unsafe { std::slice::from_raw_parts(self.host.0.add(Self::HEAD).cast::<f32>(), nt * (self.ne + self.nl)) };
+        rows.split_at(nt * self.ne)
+    }
 }
 
 /// Dimensions the attention ops need.
@@ -149,11 +223,18 @@ impl NemoDev {
         Some(())
     }
 
+    /// The FFN's block inputs of layer `il` into the first half of the rows of `fin` (queued).
+    fn ffn_read(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<()> {
+        let (f, n) = (self.layers[il].ffn.as_ref()?, self.n);
+        for t in 0..nt { be(d).nemo_read(Self::row(&self.xs, t, 3 * n), f.hc.read(), Self::a(&f.norm), Self::row(&self.fin, 2 * t, n), n, eps).ok()?; }
+        Some(())
+    }
+
     /// The FFN's block inputs and router inputs of layer `il`, read back in one trip.
     #[allow(clippy::type_complexity)]
     pub fn ffn_in(&self, d: &Dev, il: usize, nt: usize, eps: f32) -> Option<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+        self.ffn_read(d, il, nt, eps)?;
         let (f, n) = (self.layers[il].ffn.as_ref()?, self.n);
-        for t in 0..nt { be(d).nemo_read(Self::row(&self.xs, t, 3 * n), f.hc.read(), Self::a(&f.norm), Self::row(&self.fin, 2 * t, n), n, eps).ok()?; }
         crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
         let v = be(d).get::<f32>(&self.fin, 0, if f.route.is_some() { 2 * nt * n } else { (2 * nt - 1) * n }).ok()?;
         let rows: Vec<Vec<f32>> = v.chunks_exact(n).map(|c| c.to_vec()).collect();
@@ -164,10 +245,84 @@ impl NemoDev {
 
     /// The FFN's outputs of layer `il` go up and into the streams (queued).
     pub fn ffn_out(&self, d: &Dev, il: usize, upd: &[Vec<f32>]) -> Option<()> {
-        let (f, n) = (self.layers[il].ffn.as_ref()?, self.n);
         be(d).put(&upd.concat(), &self.upd, 0).ok()?;
-        for t in 0..upd.len() { be(d).nemo_write(Self::row(&self.xs, t, 3 * n), f.hc.mix(), f.hc.write(), Self::row(&self.upd, t, n), n).ok()?; }
+        self.ffn_write(d, il, upd.len())
+    }
+
+    /// The FFN's outputs in `upd` into the streams (queued).
+    fn ffn_write(&self, d: &Dev, il: usize, nt: usize) -> Option<()> {
+        let (f, n) = (self.layers[il].ffn.as_ref()?, self.n);
+        for t in 0..nt { be(d).nemo_write(Self::row(&self.xs, t, 3 * n), f.hc.mix(), f.hc.write(), Self::row(&self.upd, t, n), n).ok()?; }
         Some(())
+    }
+
+    /// `ms[i]` on the `nt` rows at `xs[i]` = (address, stride in floats) into the rows at `ys[i]` (queued). `one`: the
+    /// one-row GEMV, where the readback path takes it, so both give the same bits.
+    fn mvs(&self, d: &Dev, ms: &[&Mat], xs: &[(u64, usize)], ys: &[u64], nt: usize, one: bool) -> Option<()> {
+        if !resident(d, ms) { return None; }
+        let (p, all) = (&d.parts[0], ms.iter().map(|m| **m).collect::<Vec<_>>());
+        // All resident: `owned` holds no staged copy the launches would read.
+        let (_owned, ts) = d.tensors(p, &[&all[..]])?;
+        for ((t, &(x, s)), &y) in ts.iter().zip(xs).zip(ys) {
+            if one { p.be.gemv(t, x, y) } else { p.be.gemvn(t, x, s, y, t.rows, nt) }.ok()?;
+        }
+        Some(())
+    }
+
+    /// Router logits and latents of layer `il`'s router inputs (`route_read`), queued with their copy to the host; the
+    /// number `Overlap::wait` takes.
+    pub fn route(&self, d: &Dev, gate: &Mat, lat_down: &Mat, nt: usize) -> Option<u32> {
+        let ov = self.ov.as_ref()?;
+        // The rows of `nt` tokens are contiguous, for the one copy.
+        let (lg, la) = (ov.buf.addr(), ov.buf.addr() + 4 * (nt * ov.ne) as u64);
+        let x = (Self::row(&self.fin, 1, self.n), 2 * self.n);
+        self.mvs(d, &[gate, lat_down], &[x, x], &[lg, la], nt, nt == 1)?;
+        let seq = ov.seq.fetch_add(1, Relaxed).wrapping_add(1);
+        crate::deepseek::mat::TRIPS.fetch_add(1, Relaxed);
+        be(d).nemo_copy(lg, ov.mail.addr() + 4 * Overlap::HEAD as u64, nt * (ov.ne + ov.nl), Some((ov.mail.addr(), seq))).ok()?;
+        Some(seq)
+    }
+
+    /// The FFN block inputs of layer `il` and, on them, `up`, the clamped squared ReLU and `down`, queued: a dense FFN with
+    /// its stream write, or (`shared`) the shared expert, whose rows stay for `moe_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ffn_dev(&self, d: &Dev, il: usize, up: &Mat, down: &Mat, shared: bool, nt: usize, eps: f32, lim: f32) -> Option<()> {
+        let ov = self.ov.as_ref()?;
+        self.ffn_read(d, il, nt, eps)?;
+        let one = shared && nt == 1;
+        let (act, y) = (ov.at(1, self.n), if shared { ov.at(2, self.n) } else { Self::a(&self.upd) });
+        self.mvs(d, &[up], &[(Self::a(&self.fin), 2 * self.n)], &[act], nt, one)?;
+        be(d).relu_sqr(act, nt * up.rows, lim).ok()?;
+        self.mvs(d, &[down], &[(act, up.rows)], &[y], nt, one)?;
+        if shared { Some(()) } else { self.ffn_write(d, il, nt) }
+    }
+
+    /// Resident experts of layer `il` on the card's latents, queued (`Dev::relu2_queue`): the buffer with their sums.
+    pub fn experts(&self, d: &Dev, il: usize, ups: &[Mat], downs: &[Mat], pairs: &[Vec<(usize, usize, f32)>], nt: usize, lim: f32) -> Option<Buf> {
+        let ov = self.ov.as_ref()?;
+        d.relu2_queue(ups, downs, pairs, ov.buf.addr() + 4 * (nt * ov.ne) as u64, nt, ov.k, lim,
+            &|meta, to| be(d).nemo_copy(ov.post(il, false, meta)?, to.addr(), meta.len() / 4, None).ok())
+    }
+
+    /// The rest of MoE layer `il`, queued: the card's expert sums (`experts`) plus the host's `cpu`, normed, projected up,
+    /// the shared expert's rows added, and the stream write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_out(&self, d: &Dev, il: usize, lat_up: &Mat, sums: Option<&Buf>, cpu: Option<&[f32]>, nt: usize, eps: f32) -> Option<()> {
+        let (ov, b, n) = (self.ov.as_ref()?, be(d), self.n);
+        let host = match cpu {
+            // SAFETY: plain f32 data as bytes.
+            Some(v) => Some(ov.post(il, true, unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) })?),
+            None => None,
+        };
+        let s = match (sums, host) {
+            (Some(s), Some(h)) => { b.add(s.addr(), h, nt * ov.nl).ok()?; s.addr() }
+            (Some(s), None) => s.addr(),
+            (None, h) => { b.nemo_copy(h?, ov.at(4, n), nt * ov.nl, None).ok()?; ov.at(4, n) }
+        };
+        b.rms_norm(s, ov.nl, Self::a(self.layers[il].ffn.as_ref()?.rnorm.as_ref()?), ov.at(3, n), ov.nl, ov.nl, nt, eps).ok()?;
+        self.mvs(d, &[lat_up], &[(ov.at(3, n), ov.nl)], &[Self::a(&self.upd)], nt, false)?;
+        b.add(Self::a(&self.upd), ov.at(2, n), nt * n).ok()?;
+        self.ffn_write(d, il, nt)
     }
 
     /// The three streams of the first token (check runs).

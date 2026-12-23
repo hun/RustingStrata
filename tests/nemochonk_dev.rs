@@ -326,3 +326,27 @@ fn nemo_gdp_narrow_value_width_matches_host() {
     assert!(got_s[h * dv * dk..].iter().all(|&x| x == 7.0), "{bk}: wrote past the state");
     }
 }
+
+/// `nemo_copy` to and from mapped host memory: the words are there once the flag is, with later work still queued.
+#[test]
+fn nemo_copy_flag_follows_the_words() {
+    for (bk, gpu) in common::backends_except(&["cuda", "vulkan"]) { // HIP only
+        eprintln!("backend {bk}");
+        let g: &dyn Backend = &*gpu;
+        let n = 1300usize;
+        let (mail, host) = g.host_mailbox(16 + 2 * n).unwrap();
+        let (dev, busy) = (g.zeros::<u32>(n).unwrap(), g.zeros::<f32>(1 << 24).unwrap());
+        for seq in 1..=200u32 {
+            let v: Vec<u32> = (0..n as u32).map(|j| seq * 4099 + j).collect();
+            unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), host.add(16 + n), n) };
+            g.nemo_copy(mail.addr() + 4 * (16 + n) as u64, dev.addr(), n, None).unwrap();
+            g.nemo_copy(dev.addr(), mail.addr() + 64, n, Some((mail.addr(), seq))).unwrap();
+            g.add(busy.addr(), busy.addr(), 1 << 23).unwrap();
+            let t = std::time::Instant::now();
+            while unsafe { std::ptr::read_volatile(host) } != seq { assert!(t.elapsed().as_secs() < 10, "no flag"); std::hint::spin_loop(); }
+            let got = unsafe { std::slice::from_raw_parts(host.add(16), n) };
+            assert_eq!(got, &v[..], "copy {seq}");
+        }
+        g.sync().unwrap();
+    }
+}
