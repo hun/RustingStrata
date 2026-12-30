@@ -3044,7 +3044,7 @@ pub(crate) mod dev {
             // With the device route, on the route and off it alike, the prompt chunk's kernels, a token at a time: `nemo_gdp` runs one workgroup a head and leaves most of the card
             // idle, the scan spreads the state's rows over h * dv / 4 waves (papillon). Its per-head records lie at the
             // end of `g.work`, past the rows of y (`nemo_gdp_step`), where the caller left room for them.
-            let scan = std::env::var_os("STRATA_NEMO_DEVROUTE").is_some() && matches!(p.be.name(), "vulkan" | "hip") && dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3 && used + nt * o.rows + 16 * h <= g.work.len() / 4;
+            let scan = crate::nemochonk::forward::dev_route(&*p.be) && dk == 128 && dv <= 64 && dv % 4 == 0 && r == 3 && used + nt * o.rows + 16 * h <= g.work.len() / 4;
             let rec = g.work.addr() + 4 * (g.work.len() / 4).saturating_sub(16 * h) as u64;
             let at = |i: usize| g.work.addr() + 4 * (nt * sizes[..i].iter().sum::<usize>()) as u64;
             let (qkv, mixed, al, be, gt, rd) = (at(1), at(2), at(3), at(4), at(5), at(6));

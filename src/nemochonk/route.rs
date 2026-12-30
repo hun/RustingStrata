@@ -1,4 +1,4 @@
-//! NemoChonk's decode token with the experts chosen on the card (`STRATA_NEMO_DEVROUTE`), after Basalt's decode path
+//! NemoChonk's decode token with the experts chosen on the card (`STRATA_NEMO_FAST`), after Basalt's decode path
 //! (`src/models/mistral5`: `moe_route`/`decode_send`, `moe_ring.cu`, `experts.cpp`, `session_forward.cpp`) and the
 //! mailbox Qwen4 uses for its CPU experts: the router (`ink_route`) and the latent run
 //! on the card, a lookup shader fills the picks' slots and weights from the layer's expert table and raises the CPU

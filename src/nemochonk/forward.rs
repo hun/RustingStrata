@@ -469,6 +469,26 @@ static ATT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 /// Prompt chunks of at least this many tokens run their routed experts through `relu2_chunk`.
 pub fn fast() -> bool { std::env::var("STRATA_NEMO_FAST").as_deref() == Ok("1") }
 
+/// For tests: what stays on the host in fast mode (`HOLD_ROUTE`, `HOLD_HEAD`, `HOLD_ROWS`), of every model in this process.
+static HELD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The choice of a decode token's experts.
+#[doc(hidden)]
+pub const HOLD_ROUTE: u8 = 1;
+/// The MTP head.
+#[doc(hidden)]
+pub const HOLD_HEAD: u8 = 2;
+/// The down experts by row, for models loaded from here on.
+#[doc(hidden)]
+pub const HOLD_ROWS: u8 = 4;
+#[doc(hidden)]
+pub fn hold(what: u8, on: bool) {
+    if on { HELD.fetch_or(what, std::sync::atomic::Ordering::Relaxed); } else { HELD.fetch_and(!what, std::sync::atomic::Ordering::Relaxed); }
+}
+fn held(what: u8) -> bool { HELD.load(std::sync::atomic::Ordering::Relaxed) & what != 0 }
+
+/// Whether decode steps take the device route's kernels on `be`: fast mode, on a card that has them.
+pub(crate) fn dev_route(be: &dyn crate::backend::Backend) -> bool { fast() && !held(HOLD_ROUTE) && be.nemo_dev_route_ok() }
+
 /// Whether a prompt can borrow the expert cache (`lend_begin`): on HIP from the experts' registered file pages
 /// (`STRATA_MLOCK_EXPERTS`), elsewhere from the host arena (`arena`, `--arena`). `STRATA_NEMO_NOLEND` turns the first off.
 pub fn lends(hip: bool, arena: bool) -> bool {
@@ -521,13 +541,12 @@ const ROW_SPARE: usize = 2 << 30;
 
 /// Whether the down experts are to lie by column: fast mode with the device route on HIP, whose card copies them from
 /// registered memory (`STRATA_MLOCK_EXPERTS`), with the kernels for them. The other paths that read them take both layouts.
-/// `STRATA_NEMO_DOWN_ROWS=1` keeps the rows.
 fn wants_columns() -> bool {
     cfg!(all(target_arch = "x86_64", target_feature = "avx2")) && crate::weights::mlock_experts_on() && crate::weights::fits_ram() && card_prompt()
-        && std::env::var_os("STRATA_NEMO_DEVROUTE").is_some() && std::env::var_os("STRATA_NEMO_DOWN_ROWS").is_none()
+        && !held(HOLD_ROWS)
         && crate::deepseek::mat::dev::get().is_some_and(|d| {
             let d = d.lock().unwrap();
-            d.parts.len() == 1 && d.parts[0].be.name() == "hip" && d.parts[0].be.nemo_dev_route_ok() && d.parts[0].be.moe_f8_cols_ok()
+            d.parts.len() == 1 && d.parts[0].be.name() == "hip" && dev_route(&*d.parts[0].be) && d.parts[0].be.moe_f8_cols_ok()
         })
 }
 
@@ -1596,7 +1615,7 @@ impl<'a> NemoModel<'a> {
             self.lend_end();
             // Past `CTX` keys the attention layers run from the host caches, between two stretches of device layers.
             let long = p0 + nt > super::dev::CTX;
-            // With the device route (`STRATA_NEMO_DEVROUTE`) they run on the card too, over the caches of the prompt path.
+            // With the device route they run on the card too, over the caches of the prompt path.
             let route = self.route_ready(nt, long);
             if !route { self.route_rest(); }
             if long {
@@ -2202,8 +2221,8 @@ impl<'a> NemoModel<'a> {
         let (mut t_mix, mut t_ffn, mut t_rb) = (0f64, 0f64, 0f64);
         // The conditions of `moe` for its device path of these few tokens.
         let ahead = nd.ahead.as_ref().filter(|_| self.device_moe && nt < gpu_moe_min() && std::env::var_os("STRATA_NEMO_NOFUSE").is_none());
-        // With the device route a step off it runs the dense FFN as the route does; `STRATA_NEMO_NODENSE_DEV=1`: from a readback (`dense`).
-        let dense_dev = std::env::var_os("STRATA_NEMO_DEVROUTE").is_some() && std::env::var_os("STRATA_NEMO_NODENSE_DEV").is_none();
+        // With the device route a step off it runs the dense FFN as the route does, else from a readback (`dense`).
+        let dense_dev = dev_route(&*lock().parts[0].be);
         for il in 0..cfg.n_layer {
             let t1 = std::time::Instant::now();
             let l = &self.layers[il];

@@ -1,9 +1,9 @@
-//! NemoChonk's decode steps with the experts chosen on the card (`STRATA_NEMO_DEVROUTE=1`) against the split path, where the
+//! NemoChonk's decode steps with the experts chosen on the card (`STRATA_NEMO_FAST=1`) against the split path, where the
 //! host chooses them, on synthetic GGUFs: after papillon's tests of the same name. `NEMO_TEST_BACKEND=hip|vulkan`
 //! (default vulkan); skipped where the backend lacks the kernels (`Backend::nemo_dev_route_ok`).
 //! Every case runs in a child process: the expert budget and most switches are fixed when the GPU path opens.
 use rusting_strata::gguf::Gguf;
-use rusting_strata::nemochonk::forward::{NemoModel, devroute_copies, devroute_drafts, devroute_layers, devroute_long, devroute_picks, devroute_stalls, picks_at, trace_picks};
+use rusting_strata::nemochonk::forward::{HOLD_HEAD, HOLD_ROUTE, HOLD_ROWS, NemoModel, devroute_copies, devroute_drafts, devroute_layers, devroute_long, devroute_picks, devroute_stalls, hold, picks_at, trace_picks};
 use rusting_strata::ops::argmax;
 use std::io::Write;
 
@@ -307,17 +307,21 @@ fn child(name: &str, env: &[(&str, &str)], tight: bool, body: impl FnOnce(&Gguf,
 }
 
 /// A model loaded with the route asked for: with `STRATA_MLOCK_EXPERTS=1` on HIP its down experts lie by column then.
-fn open(g: &Gguf) -> NemoModel<'_> {
+fn open(g: &Gguf) -> NemoModel<'_> { open_as(g, true) }
+
+/// `open`, with the down experts by row unless `by_col`.
+fn open_as(g: &Gguf, by_col: bool) -> NemoModel<'_> {
+    hold(HOLD_ROWS, !by_col);
     route(true);
     let m = NemoModel::new(g).unwrap();
-    let cols = std::env::var("STRATA_MLOCK_EXPERTS").as_deref() == Ok("1") && std::env::var("NEMO_TEST_BACKEND").as_deref() == Ok("hip") && std::env::var_os("STRATA_NEMO_DOWN_ROWS").is_none();
-    assert_eq!(m.down_by_column(), cols && cfg!(target_feature = "avx2"));
+    let cols = std::env::var("STRATA_MLOCK_EXPERTS").as_deref() == Ok("1") && std::env::var("NEMO_TEST_BACKEND").as_deref() == Ok("hip");
+    assert_eq!(m.down_by_column(), by_col && cols && cfg!(target_feature = "avx2"));
     m
 }
 
 /// Switches the route. The split path runs without admission, so that it leaves the cache alone.
 fn route(on: bool) {
-    set("STRATA_NEMO_DEVROUTE", on.then_some("1"));
+    hold(HOLD_ROUTE, !on);
     set("STRATA_NEMO_NOADMIT", (!on).then_some("1"));
 }
 
@@ -466,8 +470,7 @@ fn down_experts_by_column_match_the_rows() {
         let lent = rusting_strata::nemochonk::forward::dev_chunk_lent;
         let run = |rows: bool| {
             dev_free();
-            set("STRATA_NEMO_DOWN_ROWS", rows.then_some("1"));
-            let mut m = open(g);
+            let mut m = open_as(g, !rows);
             m.attach_mtp(g).unwrap();
             set("STRATA_NEMO_NOADMIT", Some("1"));
             let mut out = vec![];
@@ -635,7 +638,7 @@ fn drafts_on_the_card_follow_the_host() {
             let tight = std::env::var("NEMO_TEST_TIGHT").as_deref() == Ok("1");
             route(true);
             let run = |n: usize, host: bool| {
-                set("STRATA_NEMO_MTP_HOST", host.then_some("1"));
+                hold(HOLD_HEAD, host);
                 // A model of its own: three lost workers end the route for good.
                 let mut m = NemoModel::new(g).unwrap();
                 m.attach_mtp(g).unwrap();
@@ -644,7 +647,7 @@ fn drafts_on_the_card_follow_the_host() {
                 for i in 0..40u32 {
                     let (a, b, c) = ((3 + 7 * i) % VOCAB as u32, (50 + 11 * i) % VOCAB as u32, (20 + 13 * i) % VOCAB as u32);
                     // Three drafts in the middle on the host: it needs the rows the card's drafts left there.
-                    set("STRATA_NEMO_MTP_HOST", (host || (20..23).contains(&i)).then_some("1"));
+                    hold(HOLD_HEAD, host || (20..23).contains(&i));
                     if !host && i == 30 { assert!(m.end_route_worker(false)); }
                     out.push(m.draft(a).unwrap());
                     // A guess whose experts all lie in VRAM does not ask for the worker.

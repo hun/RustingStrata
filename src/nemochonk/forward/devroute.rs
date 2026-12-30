@@ -1,4 +1,4 @@
-//! A decode step on the device route (`STRATA_NEMO_DEVROUTE=1`, `route.rs`): the whole token, or a token and its MTP draft,
+//! A decode step on the device route (`STRATA_NEMO_FAST=1`, `route.rs`): the whole token, or a token and its MTP draft,
 //! is queued at once. The router's choice, the experts in VRAM and their sums stay on the card, a worker thread runs the
 //! other experts, and the host reads the step's results at its end. After papillon's `forward_dev`.
 use super::*;
@@ -68,13 +68,13 @@ impl NemoModel<'_> {
     /// Whether a step of `nt` tokens takes the device route, which is built here if need be; `long`: it attends past `CTX`
     /// keys. The backend has the kernels, the experts are MXFP4 and every matrix outside them is in VRAM.
     pub(super) fn route_ready(&mut self, nt: usize, long: bool) -> bool {
-        if std::env::var_os("STRATA_NEMO_DEVROUTE").is_none() || self.route.refused || self.route.stalls >= MOST_STALLS { return false; }
+        if self.route.refused || self.route.stalls >= MOST_STALLS { return false; }
         let cfg = &self.cfg;
         if self.dumping() || self.force_host || !self.chk.is_empty() || !self.chk_mid.is_empty() || !cfg.weights_norm { return false; }
         if long && !(CARD_ATTN && self.gpu_attention()) { return false; }
         let (Some(nd), Some(dv)) = (&self.ndev, dev::get()) else { return false };
         let d = dv.lock().unwrap();
-        if d.parts.len() != 1 || !d.parts[0].be.nemo_dev_route_ok() { return false; }
+        if d.parts.len() != 1 || !dev_route(&*d.parts[0].be) { return false; }
         let card = |ms: &[&Mat]| ms.iter().all(|m| d.part_of(m) == Some(0) && m.gpu != Some(STAGED));
         let all = self.layers.iter().zip(&nd.layers).all(|(l, dl)| {
             (match &l.mixer {
@@ -104,7 +104,7 @@ impl NemoModel<'_> {
                 Some((rt, k)) => (self.route.run, self.route.keep) = (Some(rt), k),
                 None => {
                     self.route.refused = true;
-                    crate::say!("note: nemochonk: STRATA_NEMO_DEVROUTE needs MXFP4 experts and room for its tables on the card; the host chooses the experts");
+                    crate::say!("note: nemochonk: the experts are not MXFP4 or the card has no room for their tables; the host chooses the experts");
                     return false;
                 }
             }
@@ -210,11 +210,10 @@ impl NemoModel<'_> {
     /// route: the join and projection, the attention over the head's cache rows on the card and, for the last row, whose
     /// guess it is, the experts and the output. The rows before it only leave their cache rows. After papillon's
     /// `draft_card`. None when the head stays on the host path (`head_run`), which finds its state as it was.
-    /// `STRATA_NEMO_MTP_HOST=1` keeps it there.
     pub(super) fn draft_route(&mut self, next: u32) -> Option<(u32, f32)> {
         let t0 = std::time::Instant::now();
         let (rows, done) = self.mtp.as_ref().map(|h| (h.hs.len(), h.done))?;
-        if rows == 0 || rows > super::super::dev::ROWS || std::env::var_os("STRATA_NEMO_MTP_HOST").is_some() || std::env::var_os("STRATA_NEMO_DEVROUTE").is_none() { return None; }
+        if rows == 0 || rows > super::super::dev::ROWS || !fast() || held(HOLD_ROUTE | HOLD_HEAD) { return None; }
         self.open_gdev();
         self.ndev.as_ref()?.head.as_ref()?;
         self.lend_end();
