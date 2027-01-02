@@ -68,9 +68,9 @@ pub struct Lot { parked: Vec<Session>, pub room: usize }
 impl Lot {
     pub fn new(room: usize) -> Self { Self { parked: vec![], room } }
 
-
+    /// Keep a conversation, unless it is larger than the room by itself: the others stay then.
     fn push(&mut self, s: Session) {
-        self.parked.push(s);
+        if s.bytes() <= self.room { self.parked.push(s); }
         while !self.parked.is_empty() && (self.parked.iter().map(Session::bytes).sum::<usize>() > self.room || crate::memory::available_ram().is_some_and(|r| r < SPARE)) { self.parked.remove(0); }
     }
     /// Where the parked conversation that has the most of `ids` for `owner` goes on, and its index. `window`, `swa`: as for `goes_on`.
@@ -263,4 +263,25 @@ impl MuseModel<'_> {
 
     /// The prompt is read: the next turn goes on from here, whatever the client sends back of the reply.
     pub fn prompt_read(&mut self) { self.end = self.toks.len(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(tok: u32, bytes: usize) -> Session {
+        Session { toks: vec![tok], end: 1, owner: 0, at: 0, rows: vec![Rows { at: 0, k: vec![0; bytes], v: vec![] }], marks: vec![], df: None }
+    }
+
+    fn waiting(lot: &Lot) -> Vec<u32> { lot.parked.iter().map(|s| s.toks[0]).collect() }
+
+    #[test]
+    fn a_conversation_larger_than_the_room_leaves_the_others() {
+        let mut lot = Lot::new(60);
+        for t in [1, 2, 3] { lot.push(session(t, 20)); }
+        lot.push(session(4, 61));
+        assert_eq!(waiting(&lot), [1, 2, 3]);
+        lot.push(session(5, 60));
+        assert_eq!(waiting(&lot), [5]);
+    }
 }
