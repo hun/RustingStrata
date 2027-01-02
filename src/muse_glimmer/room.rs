@@ -202,6 +202,15 @@ impl<'a> Room<'a> {
 /// A request's hold on its seat, which is free again when this goes.
 pub(super) struct Chair<'r, 'a> { room: &'r Room<'a>, pub i: usize, block: Option<usize> }
 
+impl Chair<'_, '_> {
+    /// The reply ended with a tool call (`MuseModel::waits`).
+    pub fn waits(&self) {
+        let mut f = self.room.lock();
+        f.sit(self.i);
+        f.m.waits = Some(Instant::now());
+    }
+}
+
 impl Feed for Chair<'_, '_> {
     fn block(&self) -> Option<usize> { self.block }
 

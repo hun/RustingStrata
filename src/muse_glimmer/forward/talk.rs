@@ -5,6 +5,7 @@ use super::MuseModel;
 use crate::deepseek::mat::dev;
 use crate::muse_glimmer::dflash::{DfState, MuseDFlash};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The next turn may leave the last one a few tokens before the end of its prompt, where the reply's header begins.
 const SLACK: usize = 64;
@@ -15,6 +16,8 @@ const MARKS: usize = 3;
 const LOT_MIN: usize = 512;
 /// RAM that stays available beside the parked conversations.
 const SPARE: u64 = 2 << 30;
+/// A tool call nobody answered for this long counts no more.
+const WAIT: Duration = Duration::from_secs(3600);
 
 /// K/V rows of a layer from position `at` on, as the model stores them (floats on the CPU).
 struct Rows { at: usize, k: Vec<u8>, v: Vec<u8> }
@@ -54,7 +57,7 @@ fn goes_on(at: usize, window: usize, marks: &[Mark], swa: usize, lcp: usize) -> 
 fn shared(a: &[u32], b: &[u32]) -> usize { a.iter().zip(b).take_while(|(a, b)| a == b).count() }
 
 /// A conversation in host memory.
-pub(super) struct Session { toks: Vec<u32>, end: usize, owner: u64, at: usize, rows: Vec<Rows>, marks: Vec<Mark>, df: Option<DfState> }
+pub(super) struct Session { toks: Vec<u32>, end: usize, owner: u64, at: usize, rows: Vec<Rows>, marks: Vec<Mark>, df: Option<DfState>, waits: Option<Instant> }
 
 impl Session {
     fn bytes(&self) -> usize {
@@ -71,8 +74,13 @@ impl Lot {
     /// Keep a conversation, unless it is larger than the room by itself: the others stay then.
     fn push(&mut self, s: Session) {
         if s.bytes() <= self.room { self.parked.push(s); }
-        while !self.parked.is_empty() && (self.parked.iter().map(Session::bytes).sum::<usize>() > self.room || crate::memory::available_ram().is_some_and(|r| r < SPARE)) { self.parked.remove(0); }
+        while !self.parked.is_empty() && (self.parked.iter().map(Session::bytes).sum::<usize>() > self.room || crate::memory::available_ram().is_some_and(|r| r < SPARE)) { self.parked.remove(self.victim()); }
     }
+
+    /// The one to drop next: unused the longest, and one that waits for a tool's result only when all do. Its client comes back, while the
+    /// subagents it may have started for that are done when their reply ends.
+    fn victim(&self) -> usize { (0..self.parked.len()).min_by_key(|&i| self.parked[i].waits.is_some_and(|t| t.elapsed() < WAIT)).unwrap_or(0) }
+
     /// Where the parked conversation that has the most of `ids` for `owner` goes on, and its index. `window`, `swa`: as for `goes_on`.
     fn best(&self, ids: &[u32], owner: u64, window: usize, swa: usize) -> Option<((usize, Option<usize>), usize)> {
         self.parked.iter().enumerate().filter(|x| x.1.owner == owner).map(|(i, s)| {
@@ -82,6 +90,8 @@ impl Lot {
 
     #[cfg(test)]
     pub fn len(&self) -> usize { self.parked.len() }
+    #[cfg(test)]
+    pub fn bytes(&self) -> usize { self.parked.iter().map(Session::bytes).sum() }
 }
 
 impl MuseModel<'_> {
@@ -191,7 +201,7 @@ impl MuseModel<'_> {
     fn park(&self, df: &Option<MuseDFlash>) -> Session {
         let n = self.toks.len();
         let rows = self.rows(0, n, |_| true);
-        Session { toks: self.toks.clone(), end: self.end, owner: self.owner, at: self.swa_at(), rows, marks: self.marks.clone(), df: df.as_ref().map(|d| d.state()) }
+        Session { toks: self.toks.clone(), end: self.end, owner: self.owner, at: self.swa_at(), rows, marks: self.marks.clone(), df: df.as_ref().map(|d| d.state()), waits: self.waits }
     }
 
     /// The first `n` tokens of `s` in place of the conversation the model holds.
@@ -241,7 +251,7 @@ impl MuseModel<'_> {
                 n
             }
         };
-        (self.owner, self.end) = (owner, 0);
+        (self.owner, self.end, self.waits) = (owner, 0, None);
         keep
     }
 
@@ -250,7 +260,7 @@ impl MuseModel<'_> {
         self.feed_drafter(df);
         if lot.room > 0 && self.keeps && self.toks.len() >= LOT_MIN { let s = self.park(df); lot.push(s); }
         self.reset();
-        self.keeps = false;
+        (self.keeps, self.waits) = (false, None);
         if let Some(d) = df { d.reset(); }
     }
 
@@ -270,7 +280,7 @@ mod tests {
     use super::*;
 
     fn session(tok: u32, bytes: usize) -> Session {
-        Session { toks: vec![tok], end: 1, owner: 0, at: 0, rows: vec![Rows { at: 0, k: vec![0; bytes], v: vec![] }], marks: vec![], df: None }
+        Session { toks: vec![tok], end: 1, owner: 0, at: 0, rows: vec![Rows { at: 0, k: vec![0; bytes], v: vec![] }], marks: vec![], df: None, waits: None }
     }
 
     fn waiting(lot: &Lot) -> Vec<u32> { lot.parked.iter().map(|s| s.toks[0]).collect() }
@@ -283,5 +293,26 @@ mod tests {
         assert_eq!(waiting(&lot), [1, 2, 3]);
         lot.push(session(5, 60));
         assert_eq!(waiting(&lot), [5]);
+    }
+
+    #[test]
+    fn a_conversation_that_waits_for_a_tool_goes_last() {
+        let now = Instant::now();
+        let mut lot = Lot::new(60);
+        lot.push(Session { waits: Some(now), ..session(1, 30) });
+        for t in [2, 3] { lot.push(session(t, 30)); }
+        assert_eq!(waiting(&lot), [1, 3]);
+        lot.push(session(4, 40));
+        assert_eq!(waiting(&lot), [1]);
+        // Where all wait, the oldest goes.
+        for t in [5, 6] { lot.push(Session { waits: Some(now), ..session(t, 30) }); }
+        assert_eq!(waiting(&lot), [5, 6]);
+        // One that has waited for too long counts as the others do.
+        if let Some(old) = now.checked_sub(WAIT) {
+            let mut lot = Lot::new(60);
+            lot.push(Session { waits: Some(old), ..session(1, 30) });
+            for t in [2, 3] { lot.push(session(t, 30)); }
+            assert_eq!(waiting(&lot), [2, 3]);
+        }
     }
 }

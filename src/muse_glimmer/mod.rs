@@ -825,10 +825,11 @@ pub fn serve<'a>(
                 write!(c, "data: {}\n\n", chunk(body, None)).is_ok()
             }) && crate::serve::held(c, &mut alive)
         });
-        // The next request can have the seat while this one writes the rest.
-        drop(chair);
         let raw = tok.decode(&out).unwrap_or_default();
         let mut parsed = parse_reply(&raw, tools_allowed);
+        if !parsed.calls.is_empty() { chair.waits(); }
+        // The next request can have the seat while this one writes the rest.
+        drop(chair);
         let mut stop_hit = stopped;
         for s in &q.stop {
             let cut = |v: &mut String| {

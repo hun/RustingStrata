@@ -187,6 +187,8 @@ pub struct MuseModel<'a> {
     marks: Vec<talk::Mark>,
     owner: u64,
     keeps: bool,
+    /// When its last reply ended with a tool call, whose result the next request brings.
+    pub waits: Option<std::time::Instant>,
     /// No features for a drafter: none drafts in this reply.
     pub mute: bool,
     /// The second conversation (`open_second`).
@@ -195,7 +197,7 @@ pub struct MuseModel<'a> {
 
 /// What `MuseModel` holds of a conversation beside its K/V rows on the GPU.
 #[derive(Default)]
-struct Side { toks: Vec<u32>, pending_feats: Vec<Vec<f32>>, end: usize, marks: Vec<talk::Mark>, owner: u64, keeps: bool, mute: bool }
+struct Side { toks: Vec<u32>, pending_feats: Vec<Vec<f32>>, end: usize, marks: Vec<talk::Mark>, owner: u64, keeps: bool, waits: Option<std::time::Instant>, mute: bool }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Want { None, Last, All }
@@ -333,6 +335,7 @@ impl<'a> MuseModel<'a> {
             marks: Vec::new(),
             owner: 0,
             keeps: false,
+            waits: None,
             mute: false,
             side: None,
             cfg,
@@ -530,6 +533,7 @@ impl<'a> MuseModel<'a> {
         std::mem::swap(&mut self.marks, &mut s.marks);
         std::mem::swap(&mut self.owner, &mut s.owner);
         std::mem::swap(&mut self.keeps, &mut s.keeps);
+        std::mem::swap(&mut self.waits, &mut s.waits);
         std::mem::swap(&mut self.mute, &mut s.mute);
     }
 
@@ -848,6 +852,7 @@ mod tests {
             marks: vec![],
             owner: 0,
             keeps: false,
+            waits: None,
             mute: false,
             side: None,
         }

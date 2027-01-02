@@ -954,6 +954,19 @@ fn take_turns(label: &str, m: &mut MuseModel, chunk: usize, tol: f32) {
     assert_eq!(turn(m, &mut lot, &b2, 30, 0, &[]).0, 0, "{label}: a prompt with images is not kept");
     assert_eq!(turn(m, &mut lot, &a2, a.len(), 0, &[]).0, a.len(), "{label}: a goes on");
 
+    // An agent waits for a tool's result while subagents with its system prompt and others run: it stays, they go.
+    m.reset();
+    let mut lot = Lot::new(1 << 30);
+    turn(m, &mut lot, &c, sys.len(), 0, &reply);
+    m.waits = Some(std::time::Instant::now());
+    turn(m, &mut lot, &d, sys.len(), 0, &reply);
+    lot.room = lot.bytes();
+    for ids in [&a, &b] { turn(m, &mut lot, ids, 30, 0, &reply); }
+    assert_eq!(lot.len(), 1, "{label}: room for the agent alone");
+    let back = join(&[&c, &reply, &text(20, 11)]);
+    assert_eq!(turn(m, &mut lot, &back, c.len() + reply.len(), 0, &[]).0, c.len() + reply.len(), "{label}: the agent goes on");
+    assert!(m.waits.is_none(), "{label}: the result has come");
+
     // Without room only the conversation that the model holds goes on.
     let mut none = Lot::new(0);
     m.reset();
